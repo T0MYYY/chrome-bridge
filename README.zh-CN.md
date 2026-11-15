@@ -103,6 +103,7 @@ cd chrome-bridge/connector && npm install
 | `chrome_api` | 任意 `chrome.*` API，如 `windows.create`、`cookies.getAll` |
 | `chrome_events` | 订阅、读取、退订任意 `chrome.*` 事件 |
 | `chrome_status` | agent 身份、配对状态（待配对时附配对码）、端口，以及所有已接入的会话 |
+| `chrome_wait_event` | 挂起等待匹配的 `chrome.*` 事件（如用户过完验证码后标签加载完成），可按 `tabId`、子串过滤，带超时；代替轮询 |
 | `chrome_wait` | 等待一段时间，不用借助 shell |
 
 ### 存成文件

@@ -71,6 +71,22 @@ check('the right code pairs', (await e.side.pair(code)) === true); await sleep(2
 r = await A.tool('chrome_tabs');
 check('tool calls work after pairing (through the encrypted channel)', !r.err && r.text.includes('fake-ext'), r.text.slice(0, 50));
 
+// 1b. chrome_wait_event: returns only on a matching event; other tabs or missing text don't count; {timeout:true} otherwise
+{
+  const pending = A.tool('chrome_wait_event', { path: ['tabs.onUpdated', 'webNavigation.onCompleted'], tabId: 7, contains: 'complete', timeout: 4000 });
+  await sleep(300);
+  const t0 = Date.now();
+  e.side.send({ event: 'chrome', path: 'tabs.onUpdated', at: Date.now(), args: [8, { status: 'complete' }, {}] }); // another tab
+  e.side.send({ event: 'chrome', path: 'tabs.onUpdated', at: Date.now(), args: [7, { status: 'loading' }, {}] }); // without "complete"
+  await sleep(200);
+  e.side.send({ event: 'chrome', path: 'tabs.onUpdated', at: Date.now(), args: [7, { status: 'complete' }, { url: 'https://x/success' }] });
+  const w = await pending;
+  const j = JSON.parse(w.text || '{}');
+  check('chrome_wait_event returns on the matching event', !w.err && j.matched === true && j.event?.args?.[0] === 7 && Date.now() - t0 < 2000, w.text.slice(0, 80));
+  const to = await A.tool('chrome_wait_event', { path: 'tabs.onUpdated', tabId: 99, timeout: 1000 });
+  check('chrome_wait_event reports a timeout', !to.err && JSON.parse(to.text).timeout === true, to.text.slice(0, 60));
+}
+
 // 2. New session of the same agent: ready at once, no pairing
 const B = connector(); await B.init(); const pb = await B.port;
 const e2 = fakeExt(pb); await sleep(600);

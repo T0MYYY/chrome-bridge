@@ -32,6 +32,22 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const netByTab = new Map(); // tabId -> Map<requestId, rec>
 const logByTab = new Map(); // tabId -> rec[]
 const chromeEvents = []; // subscribed chrome.* events
+const eventWaiters = new Set(); // pending chrome_wait_event calls
+let eventSeq = 0;
+
+// Whether an event is the one being waited for: its path matches; with tabId, the arguments mention that tab
+// (first argument of tabs.onUpdated, or the tabId field of object arguments as in webNavigation);
+// with contains, the serialized arguments include that text (e.g. "complete", "/success")
+function eventMatches(ev, w) {
+  if (!w.paths.includes(ev.path)) return false;
+  const args = Array.isArray(ev.args) ? ev.args : [ev.args];
+  if (w.tabId !== undefined) {
+    const hit = args.some((x) => x === w.tabId || (x && typeof x === 'object' && (x.tabId === w.tabId || x.id === w.tabId)));
+    if (!hit) return false;
+  }
+  if (w.contains && !JSON.stringify(args).includes(w.contains)) return false;
+  return true;
+}
 
 function ringPush(arr, item) {
   arr.push(item);
@@ -119,7 +135,11 @@ const bridge = createBridge({
   name: 'chrome-bridge',
   version: VERSION,
   onCdpEvent: record,
-  onChromeEvent: (ev) => ringPush(chromeEvents, ev),
+  onChromeEvent: (ev) => {
+    ev = { ...ev, seq: ++eventSeq };
+    ringPush(chromeEvents, ev);
+    for (const w of eventWaiters) if (eventMatches(ev, w)) w.resolve(ev);
+  },
 });
 const { callExt, cdp } = bridge;
 
@@ -308,6 +328,23 @@ const TOOLS = [
         limit: { type: 'number', description: 'For read: how many of the latest events to return, default 50' },
       },
       required: ['action'],
+    },
+  },
+  {
+    name: 'chrome_wait_event',
+    description:
+      'Wait until a chrome.* event happens: returns at once on a match, or {timeout:true}. Use it instead of polling when you can\'t know ' +
+      'when something finishes, e.g. the user solving a CAPTCHA, logging in or submitting. Subscribes to the paths automatically. Only events after the call count. ' +
+      'Typical: path=["tabs.onUpdated","webNavigation.onCompleted"] + tabId, optionally narrowed with contains (e.g. "complete", "success").',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { description: 'Event path, a string or an array, e.g. "tabs.onUpdated"' },
+        tabId: { type: 'number', description: 'Only events of this tab (optional)' },
+        contains: { type: 'string', description: 'Text the serialized event arguments must contain (optional)' },
+        timeout: { type: 'number', description: 'Milliseconds, default 300000, max 600000' },
+      },
+      required: ['path'],
     },
   },
   {
@@ -508,6 +545,22 @@ async function dispatch(name, a = {}) {
       }
     }
 
+    case 'chrome_wait_event': {
+      const paths = (Array.isArray(a.path) ? a.path : [a.path]).filter(Boolean).map(String);
+      if (!paths.length) throw new Error('path is required');
+      for (const p of paths) await bridge.subscribe(p); // subscribing twice is harmless
+      const timeout = Math.min(Math.max(1000, a.timeout || 300000), 600000);
+      const started = Date.now();
+      const w = { paths, tabId: a.tabId, contains: a.contains };
+      const ev = await new Promise((resolve) => {
+        const t = setTimeout(() => resolve(null), timeout);
+        w.resolve = (e) => { clearTimeout(t); resolve(e); };
+        eventWaiters.add(w);
+      }).finally(() => eventWaiters.delete(w));
+      const waited = Date.now() - started;
+      return text(ev ? { matched: true, waited, event: ev } : { timeout: true, waited });
+    }
+
     case 'chrome_wait': {
       const ms = Math.min(Math.max(0, a.ms || 0), 300000);
       await sleep(ms);
@@ -537,6 +590,7 @@ Advanced:
 - Any chrome.* API or event: chrome_api / chrome_events.
 - To wait, use chrome_wait instead of a shell.
 - To download a file, or when the result is large or secret (keys etc.), pass saveTo: it goes straight to a file and you only see its size. For binary files, have chrome_eval return a fetch() result or a Blob.
+- When the user has to do something in a tab (CAPTCHA, login, submit), wait with chrome_wait_event instead of polling.
 
 Multiple sessions:
 - Several agent sessions may use the same Chrome at once without taking over from each other. Tabs with otherSessions > 0 in chrome_tabs are in use by another session: don't touch them.

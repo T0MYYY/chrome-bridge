@@ -103,6 +103,7 @@ To update later, `git pull`, reload the extension in `chrome://extensions`, and 
 | `chrome_api` | Any `chrome.*` API, e.g. `windows.create`, `cookies.getAll` |
 | `chrome_events` | Subscribe to, read and unsubscribe from any `chrome.*` event |
 | `chrome_status` | Agent identity, pairing state (with the code while pairing), port, and all connected sessions |
+| `chrome_wait_event` | Block until a matching `chrome.*` event arrives (e.g. a tab finishes loading after the user solves a CAPTCHA), with optional `tabId` / substring filters and a timeout. Replaces polling |
 | `chrome_wait` | Sleep without a shell |
 
 ### Saving to a file
