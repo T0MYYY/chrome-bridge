@@ -1,18 +1,18 @@
-// Chrome Bridge 鉴权协议 (v3) — 扩展与连接器共用这一份实现, 只依赖 WebCrypto
-// (浏览器与 Node 都有 globalThis.crypto.subtle).
+// Chrome Bridge authentication protocol (v3), shared by the extension and the connector. Needs only WebCrypto
+// (browsers and Node both have globalThis.crypto.subtle).
 //
-// 身份: 连接器每次启动在内存里生成一把 P-256 签名密钥 (= 一个智能体会话),
-//       扩展有一把持久、不可导出的签名密钥.
-// 握手 (SIGMA 结构):
-//   C → E  hello  { sC, eC, info }             sC 静态签名公钥, eC 临时 ECDH 公钥
-//   E → C  auth   { sE, eE, sig_E(th) }        th = H(所有公钥)
+// Identity: the connector has a P-256 signing key kept per agent (see connector/agent.js),
+//           the extension has a persistent, non-extractable signing key.
+// Handshake (SIGMA structure):
+//   C → E  hello  { sC, eC, info }             sC: static signing key, eC: ephemeral ECDH key (both public)
+//   E → C  auth   { sE, eE, sig_E(th) }        th = H(all public keys)
 //   C → E  auth   { sig_C(th) }
-//   会话密钥 = HKDF(ECDH(eC, eE), th), 两个方向各一把 AES-GCM 密钥.
-//   中间人即使原样转发握手, 也算不出 ECDH 共享密钥; 换掉临时公钥, 签名就对不上 th.
-// 之后每帧加密, 明文带递增序号, 防篡改、防重放、防反射.
-// 配对: 双方互不信任对方公钥时, 用户把连接器显示的 8 位码输进扩展.
-//   K = PBKDF2(码, salt = sC), 证明 = HMAC(K, 角色 ‖ th), 绑定到这条加密通道.
-//   码有 40 bit 熵且过 PBKDF2, 截获证明也无法离线穷举; 连接器端限制错误次数.
+//   session keys = HKDF(ECDH(eC, eE), th), one AES-GCM key per direction.
+//   A man in the middle relaying the handshake can't compute the ECDH secret; swapping ephemeral keys breaks the signature over th.
+// After that every frame is encrypted and carries a sequence number, against tampering, replay and reflection.
+// Pairing: when the two sides don't trust each other's key yet, the user types the connector's 8-character code into the extension.
+//   K = PBKDF2(code, salt = sC), proof = HMAC(K, role ‖ th), bound to this encrypted channel.
+//   The code has 40 bits of entropy and goes through PBKDF2, so a captured proof can't be brute-forced offline; the connector limits wrong attempts.
 
 export const PROTOCOL = 3;
 export const CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // Crockford base32
@@ -25,7 +25,7 @@ const SIGN = { name: 'ECDSA', namedCurve: 'P-256' };
 const SIGN_ALG = { name: 'ECDSA', hash: 'SHA-256' };
 const DH = { name: 'ECDH', namedCurve: 'P-256' };
 
-// ---------- 编码 ----------
+// ---------- Encoding ----------
 
 export function b64(buf) {
   const u = new Uint8Array(buf);
@@ -53,7 +53,7 @@ function concat(...parts) {
   return out;
 }
 
-// ---------- 密钥 ----------
+// ---------- Keys ----------
 
 export const newSigningKey = (extractable = false) => subtle.generateKey(SIGN, extractable, ['sign', 'verify']);
 export const newEphemeral = () => subtle.generateKey(DH, false, ['deriveBits']);
@@ -81,7 +81,7 @@ export async function verify(pubB64, sigB64, role, th) {
   }
 }
 
-// 两个方向各一把密钥: send/recv 由角色决定, 一方发的帧不能被反射回给它自己
+// One key per direction: the role decides send/recv, so a frame can't be reflected back to its sender
 export async function deriveChannel(ephPriv, peerEphB64, th, role) {
   const peer = await subtle.importKey('raw', unb64(peerEphB64), DH, false, []);
   const shared = await subtle.deriveBits({ name: 'ECDH', public: peer }, ephPriv, 256);
@@ -104,7 +104,7 @@ export class Channel {
     this.recvKey = recvKey;
     this.sendSeq = 0;
     this.recvSeq = 0;
-    this.queue = Promise.resolve(); // 加密是异步的, 串行化以保证序号与发送顺序一致
+    this.queue = Promise.resolve(); // encryption is async; serialize it so sequence numbers match the sending order
   }
 
   seal(obj) {
@@ -121,19 +121,19 @@ export class Channel {
     return p;
   }
 
-  // 解密失败或序号不对 (篡改、重放、丢帧) 一律抛错, 调用方应断开连接
+  // Throws on a failed decryption or wrong sequence number (tampering, replay, lost frame); the caller should disconnect
   async open(buf) {
     const u = new Uint8Array(buf);
-    if (u.length < 29) throw new Error('帧过短');
+    if (u.length < 29) throw new Error('Frame too short');
     const pt = await subtle.decrypt({ name: 'AES-GCM', iv: u.subarray(0, 12) }, this.recvKey, u.subarray(12));
     const { seq, m } = JSON.parse(dec.decode(pt));
-    if (seq !== this.recvSeq) throw new Error(`序号错误: 期望 ${this.recvSeq}, 收到 ${seq}`);
+    if (seq !== this.recvSeq) throw new Error(`Wrong sequence number: expected ${this.recvSeq}, got ${seq}`);
     this.recvSeq++;
     return m;
   }
 }
 
-// ---------- 配对码 ----------
+// ---------- Pairing code ----------
 
 export function newCode() {
   const r = globalThis.crypto.getRandomValues(new Uint8Array(8));
@@ -142,7 +142,7 @@ export function newCode() {
 
 export const formatCode = (code) => code.slice(0, 4) + '-' + code.slice(4);
 
-// 容错: 大小写、分隔符, 以及 Crockford 规则 O→0, I/L→1
+// Tolerant input: case, separators and Crockford's O→0, I/L→1
 export function normalizeCode(s) {
   return String(s)
     .toUpperCase()

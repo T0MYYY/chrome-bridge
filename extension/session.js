@@ -1,15 +1,15 @@
-// 一条连接上的握手、配对与加密收发 — 连接器端 (ConnectorSide) 与扩展端 (ExtensionSide).
-// 与 Chrome、Node 的具体 API 无关: 通过 transport { sendText, sendBinary, close } 收发,
-// 收到的数据交给 receive(). 两端共用这个文件, 测试也直接用它.
+// Handshake, pairing and encrypted messages on one connection: connector side (ConnectorSide) and extension side (ExtensionSide).
+// Independent of Chrome and Node APIs: sends through transport { sendText, sendBinary, close },
+// incoming data goes to receive(). Both ends share this file, and the tests use it directly.
 //
-// 状态: hello → secure (加密通道已建立) → ready (双方都信任对方的静态公钥).
-// secure 但未 ready = 待配对: 只接受配对消息, 不收发业务消息.
+// States: hello → secure (encrypted channel up) → ready (both sides trust each other's static key).
+// secure but not ready = waiting to pair: only pairing messages are accepted, no application messages.
 
 import * as P from './protocol.js';
 
 const PAIR_TIMEOUT_MS = 15000;
 
-// 收到的帧必须按顺序解密 (序号校验), 而解密是异步的: 串起来
+// Frames must be decrypted in order (sequence check) and decryption is async: chain them
 class Serial {
   constructor() {
     this.q = Promise.resolve();
@@ -39,7 +39,7 @@ class Side {
         if (typeof data === 'string') await this.onText(JSON.parse(data));
         else await this.onFrame(await this.ch.open(data));
       } catch (e) {
-        this.fail('协议错误: ' + ((e && e.message) || e));
+        this.fail('Protocol error: ' + ((e && e.message) || e));
       }
     });
   }
@@ -52,9 +52,9 @@ class Side {
     if (this.state !== 'closed') this.t.sendBinary(buf);
   }
 
-  // 业务消息只在 ready 后收发
+  // Application messages only once ready
   send(obj) {
-    if (this.state !== 'ready') return Promise.reject(new Error('连接尚未就绪'));
+    if (this.state !== 'ready') return Promise.reject(new Error('Connection not ready'));
     return this.sendSecure({ t: 'msg', d: obj });
   }
 
@@ -75,7 +75,7 @@ class Side {
   }
 }
 
-// ---------------- 连接器端 ----------------
+// ---------------- Connector side ----------------
 // opts: identity { sk, pub }, info, isTrustedExt(pub), trustExt(pub),
 //       pairing() -> { code, key }, pairFailed(), onReady, onPending, onMessage, onRevoked, onFail
 
@@ -94,15 +94,15 @@ export class ConnectorSide extends Side {
   }
 
   async onText(m) {
-    if (this.state !== 'hello' || m.t !== 'auth') throw new Error('意外的明文消息');
+    if (this.state !== 'hello' || m.t !== 'auth') throw new Error('Unexpected plaintext message');
     this.sE = m.sE;
     this.th = await P.transcript({ sC: this.o.identity.pub, eC: this.eC, sE: m.sE, eE: m.eE });
-    if (!(await P.verify(m.sE, m.sig, 'E', this.th))) throw new Error('扩展签名无效');
+    if (!(await P.verify(m.sE, m.sig, 'E', this.th))) throw new Error('Invalid extension signature');
     this.ch = await P.deriveChannel(this.eph.privateKey, m.eE, this.th, 'C');
     this.t.sendText(JSON.stringify({ t: 'auth', sig: await P.sign(this.o.identity.sk, 'C', this.th) }));
     this.state = 'secure';
     this.myTrust = !!this.o.isTrustedExt(this.sE);
-    // agent 信息 (目录、pid 等) 只走加密通道, 不在明文 hello 里暴露
+    // Agent details (folder, pid etc.) only go through the encrypted channel, never in the plaintext hello
     await this.sendSecure({ t: 'state', trusts: this.myTrust, info: this.o.info });
   }
 
@@ -123,7 +123,7 @@ export class ConnectorSide extends Side {
         }
         this.myTrust = true;
         this.o.trustExt(this.sE);
-        // 扩展验过我们的证明后会发 state{trusts:true}, 那时才进入 ready
+        // After checking our proof the extension sends state{trusts:true}; only then are we ready
         return this.sendSecure({ t: 'pair-ok', proof: await P.pairProof(await key, 'C', this.th) });
       }
       case 'msg':
@@ -133,7 +133,7 @@ export class ConnectorSide extends Side {
   }
 }
 
-// ---------------- 扩展端 ----------------
+// ---------------- Extension side ----------------
 // opts: identity { sk, pub }, trustOf(sC) -> 'trusted' | 'revoked' | null,
 //       onReady, onPending, onMessage, onTrusted(sC, info), onFail
 
@@ -146,7 +146,7 @@ export class ExtensionSide extends Side {
 
   async onText(m) {
     if (this.state === 'hello' && m.t === 'hello') {
-      if (m.bridge !== 'chrome-bridge' || m.protocol !== P.PROTOCOL) return this.fail('不是兼容的连接器', 4003);
+      if (m.bridge !== 'chrome-bridge' || m.protocol !== P.PROTOCOL) return this.fail('Not a compatible connector', 4003);
       this.sC = m.sC;
       this.eC = m.eC;
       this.info = {};
@@ -158,14 +158,14 @@ export class ExtensionSide extends Side {
       return;
     }
     if (this.state === 'authsent' && m.t === 'auth') {
-      if (!(await P.verify(this.sC, m.sig, 'C', this.th))) throw new Error('连接器签名无效');
+      if (!(await P.verify(this.sC, m.sig, 'C', this.th))) throw new Error('Invalid connector signature');
       this.ch = await P.deriveChannel(this.eph.privateKey, this.eC, this.th, 'E');
       this.state = 'secure';
       const trust = this.o.trustOf(this.sC);
       this.myTrust = trust === 'trusted';
       return this.sendSecure({ t: 'state', trusts: this.myTrust, revoked: trust === 'revoked' });
     }
-    throw new Error('意外的明文消息');
+    throw new Error('Unexpected plaintext message');
   }
 
   async onFrame(m) {
@@ -180,7 +180,7 @@ export class ExtensionSide extends Side {
         const w = this.pairWaiter;
         if (!w) return;
         this.pairWaiter = null;
-        // 连接器也必须证明它知道这个码: 否则冒充者只要回一句 pair-ok 就能被信任
+        // The connector must prove it knows the code too, or an impostor could gain trust just by answering pair-ok
         if (!(await P.checkPairProof(w.key, 'C', this.th, m.proof))) return w.resolve(false);
         this.myTrust = true;
         this.peerTrust = true;
@@ -200,7 +200,7 @@ export class ExtensionSide extends Side {
     }
   }
 
-  // 用户输入的码: 若与这个连接器显示的码一致, 双方互相信任
+  // A code typed by the user: if it matches the one this connector shows, both sides trust each other
   async pair(code) {
     if (this.state !== 'secure' || this.pairWaiter) return false;
     const key = await P.codeKey(code, this.sC);

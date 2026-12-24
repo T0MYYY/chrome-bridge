@@ -1,4 +1,4 @@
-// 协议测试: 正常配对 / 重连免配对 / 各类攻击. 运行: node test/protocol.test.mjs
+// Protocol test: pairing / reconnecting without pairing / attacks. Run: node test/protocol.test.mjs
 import * as P from '../extension/protocol.js';
 import { ConnectorSide, ExtensionSide } from '../extension/session.js';
 
@@ -6,7 +6,7 @@ const results = [];
 const check = (name, ok, extra = '') => { results.push(ok); console.log(ok ? 'PASS' : 'FAIL', name, extra); };
 const tick = (ms = 200) => new Promise((r) => setTimeout(r, ms));
 
-// 一对内存传输: a.sendX -> b.receive. tap 可拦截/改写 (模拟中间人)
+// A pair of in-memory transports: a.sendX -> b.receive. tap can intercept or rewrite (simulated man in the middle)
 function wire(tap = {}) {
   const ends = {};
   const mk = (self, other) => ({
@@ -58,29 +58,29 @@ const cid = await identity(), eid = await identity();
 const cs = connectorState(); cs.idPub = cid.pub; cs.newKey();
 const extTrust = new Map();
 
-// 1. 首次: 双方都不信任 -> 待配对
+// 1. First use: neither side trusts the other -> waiting to pair
 let { C, E, log } = makePair({ cid, eid, cs, extTrust });
 await C.start(); await tick();
-check('首次连接进入待配对, 不就绪', log.ePending && !log.cReady && !log.eReady && E.state === 'secure');
-await C.send({ x: 1 }).then(() => check('未就绪时业务消息被拒', false), () => check('未就绪时业务消息被拒', true));
+check('first connection waits to pair, not ready', log.ePending && !log.cReady && !log.eReady && E.state === 'secure');
+await C.send({ x: 1 }).then(() => check('application messages are refused until ready', false), () => check('application messages are refused until ready', true));
 
-// 2. 错误的码
+// 2. Wrong code
 let ok = await E.pair('WRONG123');
-check('错误配对码被拒', ok === false && !log.eReady);
+check('a wrong code is refused', ok === false && !log.eReady);
 
-// 3. 正确的码 (用户输入格式宽松: 小写, 带横杠)
+// 3. Right code (lenient input: lower case, with dash)
 const typed = P.formatCode(cs.code).toLowerCase();
 ok = await E.pair(typed); await tick();
-check('正确配对码 -> 双方就绪', ok && log.cReady && log.eReady, typed);
+check('right code -> both sides ready', ok && log.cReady && log.eReady, typed);
 await C.send({ cmd: 'tabs.list' }); await E.send({ reply: 42 }); await tick();
-check('就绪后加密收发正常', log.eMsgs[0]?.cmd === 'tabs.list' && log.cMsgs[0]?.reply === 42);
+check('encrypted messages work once ready', log.eMsgs[0]?.cmd === 'tabs.list' && log.cMsgs[0]?.reply === 42);
 
-// 4. 重连: 双方已互信 -> 直接就绪, 不用配对
+// 4. Reconnect: both trust each other -> ready at once, no pairing
 ({ C, E, log } = makePair({ cid, eid, cs, extTrust }));
 await C.start(); await tick();
-check('重连免配对, 直接就绪', log.cReady && log.eReady && !log.ePending);
+check('reconnecting needs no pairing, ready at once', log.cReady && log.eReady && !log.ePending);
 
-// 5. 冒充连接器: 照抄合法连接器的公钥, 但没有私钥 -> 签名对不上
+// 5. Fake connector: copies a legitimate public key but lacks the private key -> signature doesn't match
 {
   const fake = await identity();
   const w = wire();
@@ -88,48 +88,48 @@ check('重连免配对, 直接就绪', log.cReady && log.eReady && !log.ePending
   const C2 = new ConnectorSide(w.tC, { identity: { sk: fake.sk, pub: cid.pub }, info: {}, isTrustedExt: () => true, trustExt: () => {}, pairing: () => ({}), pairFailed: () => {}, onMessage: () => {} });
   w.ends.C = C2; w.ends.E = E2;
   await C2.start(); await tick();
-  check('冒用已信任公钥的假连接器被识破', E2.state === 'closed' && /签名无效/.test(E2.closedWith?.reason || ''), E2.closedWith?.reason);
+  check('a fake connector using a trusted public key is caught', E2.state === 'closed' && /Invalid connector signature/.test(E2.closedWith?.reason || ''), E2.closedWith?.reason);
 }
 
-// 6. 假连接器 (自己的密钥): 扩展不信任 -> 待配对; 用户输入真码也配不上 (它给不出证明)
+// 6. Fake connector with its own key: not trusted -> waiting to pair; even the real code fails (it can't prove it)
 {
   const fake = await identity();
   const fcs = connectorState(); fcs.idPub = fake.pub; fcs.newKey();
   const m = makePair({ cid: fake, eid, cs: fcs, extTrust });
   await m.C.start(); await tick();
   const r = await m.E.pair(cs.code); await tick();
-  check('假连接器拿不到信任 (真码配不上它)', m.log.ePending && r === false && !m.log.eReady && !extTrust.has(fake.pub));
+  check('a fake connector gains no trust (the real code fails)', m.log.ePending && r === false && !m.log.eReady && !extTrust.has(fake.pub));
 }
 
-// 7. 中间人原样转发握手, 然后往通道里注入伪造帧 / 重放旧帧
+// 7. A man in the middle relays the handshake, then injects forged frames / replays old ones
 {
   let lastToE = null;
   const tap = { C: { bin: (b) => { lastToE = b; m.E.receive(b); } } };
   const m = makePair({ cid, eid, cs, extTrust, tap });
   await m.C.start(); await tick();
-  check('中间人转发下双方照常就绪 (它只是管道)', m.log.cReady && m.log.eReady);
+  check('both sides get ready through a relaying man in the middle (just a pipe)', m.log.cReady && m.log.eReady);
   await m.C.send({ n: 1 }); await tick();
   m.E.receive(lastToE); await tick();
-  check('重放旧帧 -> 连接被断开', m.E.state === 'closed', m.E.closedWith?.reason);
+  check('replayed frame -> disconnected', m.E.state === 'closed', m.E.closedWith?.reason);
 }
 {
   const m = makePair({ cid, eid, cs, extTrust });
   await m.C.start(); await tick();
   const forged = new Uint8Array(64); crypto.getRandomValues(forged);
   m.E.receive(forged.buffer); await tick();
-  check('注入伪造帧 -> 连接被断开', m.E.state === 'closed');
+  check('forged frame -> disconnected', m.E.state === 'closed');
 }
 
-// 8. 中间人替换临时公钥 (想自己做两段 ECDH) -> 签名覆盖了临时公钥, 对不上
+// 8. A man in the middle swaps the ephemeral key (to split the ECDH) -> it is covered by the signature, no match
 {
   const evil = await P.newEphemeral(); const evilPub = await P.exportPub(evil.publicKey);
   const tap = { C: { text: (s) => { const j = JSON.parse(s); if (j.t === 'hello') j.eC = evilPub; m.E.receive(JSON.stringify(j)); } } };
   const m = makePair({ cid, eid, cs, extTrust, tap });
   await m.C.start(); await tick(80);
-  check('替换临时公钥的中间人被识破', m.E.state === 'closed' || m.C.state === 'closed', (m.E.closedWith || m.C.closedWith)?.reason);
+  check('a man in the middle swapping ephemeral keys is caught', m.E.state === 'closed' || m.C.state === 'closed', (m.E.closedWith || m.C.closedWith)?.reason);
 }
 
-// 9. 假扩展对真连接器在线猜码: 3 次错误后码自动轮换
+// 9. Fake extension guessing codes against a real connector: the code rotates after 3 wrong attempts
 {
   const fakeExt = await identity();
   const before = cs.rotations; const oldCode = cs.code;
@@ -138,23 +138,23 @@ check('重连免配对, 直接就绪', log.cReady && log.eReady && !log.ePending
     await m.C.start(); await tick();
     await m.E.pair(P.newCode());
   }
-  check('连续 3 次错码后配对码轮换', cs.rotations === before + 1 && cs.code !== oldCode);
-  check('假扩展没有被信任', !cs.trustedExt.has(fakeExt.pub));
+  check('the code rotates after 3 wrong attempts', cs.rotations === before + 1 && cs.code !== oldCode);
+  check('the fake extension is not trusted', !cs.trustedExt.has(fakeExt.pub));
 }
 
-// 10. 扩展撤销了这个 agent -> 连接器收到 revoked, 不能直接重新配对同一把密钥
+// 10. The extension revoked this agent -> the connector gets revoked and can't pair again with the same key
 {
   const t2 = new Map(extTrust); t2.set(cid.pub, 'revoked');
   const m = makePair({ cid, eid, cs, extTrust: t2 });
   await m.C.start(); await tick();
-  check('被撤销的 agent 收到 revoked 通知, 不进入待配对', m.log.revoked && !m.log.ePending && !m.log.eReady);
+  check('a revoked agent is told so and does not wait to pair', m.log.revoked && !m.log.ePending && !m.log.eReady);
 }
 
-// 11. 配对码: 40 bit 熵, 格式宽松
+// 11. Pairing code: 40 bits of entropy, lenient format
 {
   const c = P.newCode();
-  check('配对码 8 位 Crockford base32', /^[0-9A-HJKMNP-TV-Z]{8}$/.test(c), c);
-  check('输入容错 (o→0, i/l→1, 大小写, 横杠)', P.normalizeCode('ab1o-il2z') === 'AB10112Z');
+  check('the code is 8 characters of Crockford base32', /^[0-9A-HJKMNP-TV-Z]{8}$/.test(c), c);
+  check('lenient input (o→0, i/l→1, case, dash)', P.normalizeCode('ab1o-il2z') === 'AB10112Z');
 }
 
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);

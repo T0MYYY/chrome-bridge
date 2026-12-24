@@ -1,49 +1,50 @@
 // Chrome Bridge — service worker
 //
-// 通过 WebSocket 连到本地 MCP 连接器. 提供三类通用出口, 新需求不必再改扩展:
-//   cdp.*     任意 Chrome DevTools Protocol 方法 (经 chrome.debugger, 无需调试端口)
-//   api.call  任意 chrome.* 扩展 API
-//   events.*  订阅任意 chrome.* 事件并转发给连接器
-// 另保留 tabs.* 几个便捷方法.
+// Connects to the local MCP connectors over WebSocket. Three generic entry points, so new needs don't require changes here:
+//   cdp.*     any Chrome DevTools Protocol method (through chrome.debugger, no debugging port)
+//   api.call  any chrome.* extension API
+//   events.*  subscribe to any chrome.* event and forward it to the connector
+// Plus a few tabs.* conveniences.
 //
-// 多会话: 每个 agent 会话有自己的连接器, 各占 9333 起的一个端口.
-// 这里扫描整个区间, 对每个连接器各维持一条连接 (conn). 命令从哪条连接来,
-// 结果就回哪条; 调试器附加与事件订阅按 conn 记账 (引用计数), 一个会话
-// detach 或退出, 只释放它自己的那份, 不会把别的会话正在用的标签断掉.
+// Multiple sessions: each agent session has its own connector on one port from 9333 up.
+// We scan the whole range and keep one connection (conn) per connector. Results go back on the connection the
+// command came from; debugger attachments and event subscriptions are counted per conn, so when a session
+// detaches or exits, only its own share is released and tabs used by other sessions stay attached.
 //
-// 鉴权 (见 protocol.js / session.js): 每条连接先做双向签名握手、建立加密通道;
-// 只执行已配对 agent 的命令. 未配对的连接器只能发起配对请求, 由用户在弹窗里
-// 输入 agent 显示的配对码确认. 一个 agent 配对一次, 它以后的会话都免配对.
+// Authentication (see protocol.js / session.js): every connection starts with a mutual signed handshake and an
+// encrypted channel. Only commands from paired agents run. An unpaired connector can only ask to be paired; the user
+// confirms by typing the code shown by the agent into the popup. Once paired, an agent's later sessions need no code.
 //
-// 附加到标签页时会开启 Target.setAutoAttach (flatten), 跨站 iframe (OOPIF)
-// 与 worker 的子会话会被自动附加并打开 Network/Runtime/Log, 它们的事件
-// 带 sessionId 一并转发 — 否则这些请求对主会话是不可见的.
+// Attaching to a tab turns on Target.setAutoAttach (flatten): child sessions of cross-site iframes (OOPIF)
+// and workers are attached automatically with Network/Runtime/Log enabled, and their events are forwarded
+// with a sessionId. Otherwise the main session would never see those requests.
 
 import * as P from './protocol.js';
 import { ExtensionSide } from './session.js';
+import { loadLang } from './i18n.js';
 
 const BASE_PORT = 9333;
-const PORT_SPAN = 20; // 必须与连接器 index.js 的 PORT_SPAN 一致
+const PORT_SPAN = 20; // must match PORT_SPAN in the connector's core.js
 const SCAN_MS = 1000;
 const PROBE_TIMEOUT_MS = 800;
-const FOREIGN_RETRY_MS = 30000; // 端口上是别的程序: 少去打扰它
+const FOREIGN_RETRY_MS = 30000; // some other program uses this port: don't bother it often
 const HANDSHAKE_MS = 5000;
-const KEEPALIVE_MS = 20000; // 扩展 API 调用与 WebSocket 消息会重置 service worker 的 30 秒空闲计时
+const KEEPALIVE_MS = 20000; // extension API calls and WebSocket messages reset the service worker's 30-second idle timer
 const PROTOCOL_VERSION = '1.3';
 const TAB_DOMAINS = ['Page', 'Runtime', 'Network', 'Log'];
 const CHILD_DOMAINS = ['Runtime', 'Network', 'Log'];
 
 const conns = new Map(); // port -> conn { port, ws, side, ready, pending, info }
-const retryAt = new Map(); // port -> at  在此之前不再探测该端口
-const probing = new Set(); // 正在探测的端口
+const retryAt = new Map(); // port -> time before which the port is not probed again
+const probing = new Set(); // ports being probed
 const attached = new Map(); // key -> { d, owners: Set<conn> }
-const attaching = new Map(); // key -> Promise  并发附加去重
+const attaching = new Map(); // key -> Promise, avoids attaching twice at once
 const subscriptions = new Map(); // 'tabs.onUpdated' -> { ev, listener, conns: Set<conn> }
 
 const log = (...a) => console.log('[bridge]', ...a);
 
-// ---------- 序列化 ----------
-// chrome.* 的返回值可能带函数或 ArrayBuffer, 统一转成可 JSON 的形式.
+// ---------- Serialization ----------
+// chrome.* results may contain functions or ArrayBuffers; turn them into something JSON can hold.
 
 function toJSONSafe(v, depth = 0) {
   if (v === undefined) return null;
@@ -57,9 +58,9 @@ function toJSONSafe(v, depth = 0) {
   return out;
 }
 
-// ---------- 身份与信任 ----------
-// 扩展的签名密钥不可导出, 存 IndexedDB (CryptoKey 只能存这里, chrome.storage 存不了).
-// 信任表存 chrome.storage.local: 已配对 agent 的连接器公钥, 以及被撤销的公钥.
+// ---------- Identity and trust ----------
+// The extension's signing key is non-extractable and lives in IndexedDB (chrome.storage can't hold a CryptoKey).
+// The trust list is in chrome.storage.local: connector public keys of paired agents, and revoked ones.
 
 function kv(mode, fn) {
   return new Promise((resolve, reject) => {
@@ -92,16 +93,16 @@ const trustReady = chrome.storage.local.get(['agents', 'revoked']).then((d) => {
 const saveTrust = () => chrome.storage.local.set({ agents: trust.agents, revoked: trust.revoked.slice(-200) });
 const trustOf = (pub) => (trust.revoked.includes(pub) ? 'revoked' : trust.agents[pub] ? 'trusted' : null);
 
-// ---------- 连接管理 ----------
+// ---------- Connections ----------
 
 function send(conn, obj) {
   if (conn.ready) conn.side.send(obj).catch(() => {});
 }
 
-// 发现: 先用普通 HTTP 探测, 确认端口上是连接器再建 WebSocket.
-// 不直接对每个端口开 WebSocket, 是因为 Chrome 会对连续失败的 WebSocket 连接限流
-// (实测一轮 20 个端口全失败后, 新连接被推迟 7-26 秒), 而 fetch 被拒不受此限,
-// 本机端口被拒只需几毫秒.
+// Discovery: probe with plain HTTP and only open a WebSocket once a connector is confirmed.
+// Chrome throttles WebSockets after repeated failures (measured: after one round of 20 failed ports, new
+// connections were delayed 7-26 seconds). Refused fetches aren't throttled, and a refusal on a local port
+// takes only milliseconds.
 function scan() {
   const now = Date.now();
   for (let port = BASE_PORT; port < BASE_PORT + PORT_SPAN; port++) {
@@ -121,7 +122,7 @@ async function probe(port) {
     if (info?.bridge === 'chrome-bridge' && info.protocol === P.PROTOCOL) await open(port);
     else retryAt.set(port, Date.now() + FOREIGN_RETRY_MS);
   } catch {
-    // 没人监听: 下一轮再探
+    // nobody listening: try again next round
   } finally {
     probing.delete(port);
   }
@@ -140,11 +141,11 @@ async function open(port) {
   ws.binaryType = 'arraybuffer';
   const conn = { port, ws, side: null, ready: false, pending: false, info: {} };
   conns.set(port, conn);
-  // 握手限时: 端口上可能是冒充者或卡住的程序
+  // Time limit for the handshake: the port may belong to an impostor or a stuck program
   const handshake = setTimeout(() => !conn.ready && !conn.pending && ws.close(), HANDSHAKE_MS);
 
   conn.side = new ExtensionSide(
-    // close 不带 reason: 浏览器要求 reason 不超过 123 字节, 中文原因会超
+    // close without a reason: browsers throw if it is longer than 123 bytes
     { sendText: (d) => ws.send(d), sendBinary: (d) => ws.send(d), close: (code) => ws.close(code) },
     {
       identity,
@@ -165,7 +166,7 @@ async function open(port) {
           if (conn.info.agent?.client) a.client = conn.info.agent.client;
           saveTrust();
         }
-        log('已接入会话', port, conn.info.cwd);
+        log('session connected', port, conn.info.cwd);
         refreshBadge();
       },
       onPending: () => {
@@ -177,7 +178,7 @@ async function open(port) {
         refreshBadge();
       },
       onMessage: (msg) => onCommand(conn, msg),
-      onFail: (reason) => log('拒绝连接', port, reason),
+      onFail: (reason) => log('connection refused', port, reason),
     }
   );
 
@@ -188,12 +189,12 @@ async function open(port) {
     if (conns.get(port) === conn) conns.delete(port);
     chrome.notifications.clear('pair-' + port).catch(() => {});
     if (conn.ready) {
-      log('会话断开', port);
+      log('session ended', port);
       release(conn);
     }
-    // 会话断开或连接器换了密钥 (4004): 端口多半马上被复用, 立即重扫
+    // Session ended or the connector rotated its key (4004): the port is likely reused at once, so rescan now
     if (conn.ready || conn.pending || ev.code === 4004) retryAt.delete(port);
-    // 4001: 该连接器已服务另一个扩展实例 (另一个 Chrome profile)
+    // 4001: this connector already serves another extension instance (another Chrome profile)
     else retryAt.set(port, Date.now() + (ev.code === 4001 ? FOREIGN_RETRY_MS : 2000));
     refreshBadge();
   };
@@ -211,7 +212,7 @@ async function onCommand(conn, msg) {
   }
 }
 
-// 会话断开: 释放它占用的调试器附加与事件订阅
+// Session ended: release its debugger attachments and event subscriptions
 function release(conn) {
   for (const [k, e] of attached) {
     if (e.owners.delete(conn) && e.owners.size === 0) realDetach(k, e.d);
@@ -224,21 +225,21 @@ const pendingConns = () => [...conns.values()].filter((c) => c.pending && !c.rea
 
 function status(conn) {
   return {
-    扩展版本: chrome.runtime.getManifest().version,
-    会话: readyConns().map((c) => ({
-      本会话: c === conn,
+    extensionVersion: chrome.runtime.getManifest().version,
+    sessions: readyConns().map((c) => ({
+      thisSession: c === conn,
       agent: c.info.agent?.label,
-      端口: c.port,
+      port: c.port,
       pid: c.info.pid,
-      目录: c.info.cwd,
-      启动于: c.info.startedAt ? new Date(c.info.startedAt).toLocaleString() : null,
-      附加的标签: [...attached].filter(([, e]) => e.owners.has(c)).map(([k]) => k),
-      订阅: [...subscriptions].filter(([, s]) => s.conns.has(c)).map(([p]) => p),
+      cwd: c.info.cwd,
+      startedAt: c.info.startedAt ? new Date(c.info.startedAt).toLocaleString() : null,
+      attachedTabs: [...attached].filter(([, e]) => e.owners.has(c)).map(([k]) => k),
+      subscriptions: [...subscriptions].filter(([, s]) => s.conns.has(c)).map(([p]) => p),
     })),
   };
 }
 
-// ---------- 配对提醒 ----------
+// ---------- Pairing notice ----------
 
 function refreshBadge() {
   const n = pendingConns().length;
@@ -246,15 +247,16 @@ function refreshBadge() {
   chrome.action.setBadgeBackgroundColor({ color: '#d4790b' });
 }
 
-function notifyPending(conn) {
+async function notifyPending(conn) {
+  const { t } = await loadLang();
   const a = conn.info.agent || {};
   chrome.notifications
     .create('pair-' + conn.port, {
       type: 'basic',
       iconUrl: 'icon128.png',
-      title: '有 agent 请求控制 Chrome',
-      message: `${a.label || '未识别的 agent'}\n${conn.info.cwd || ''}`,
-      contextMessage: '点击输入 agent 显示的配对码; 不认识就忽略',
+      title: t('notifyTitle'),
+      message: `${a.label || t('unknownAgent')}\n${conn.info.cwd || ''}`,
+      contextMessage: t('notifyHint'),
       priority: 1,
     })
     .catch(() => {});
@@ -266,7 +268,7 @@ chrome.notifications.onClicked.addListener((id) => {
   chrome.action.openPopup().catch(() => {});
 });
 
-// ---------- 弹窗 ----------
+// ---------- Popup ----------
 
 async function popupStatus() {
   await trustReady;
@@ -283,15 +285,16 @@ async function popupStatus() {
   };
 }
 
-// 用户输入的码发给所有待配对的连接, 只有显示这个码的那个连接器能给出正确的回应.
-// 发给冒充者也无妨: 它拿到的证明经 PBKDF2 且有 40 bit 熵, 无法反推出码.
+// Errors are keys of i18n.js, shown by the popup.
+// The code goes to every connection waiting to pair; only the connector showing it can answer correctly.
+// Sending it to an impostor is harmless: the proof went through PBKDF2 with 40 bits of entropy and can't be reversed.
 async function pairWith(code) {
   const list = pendingConns();
-  if (!list.length) return { ok: false, error: '没有待配对的 agent' };
-  if (P.normalizeCode(code).length !== 8) return { ok: false, error: '配对码是 8 位' };
+  if (!list.length) return { ok: false, error: 'noPending' };
+  if (P.normalizeCode(code).length !== 8) return { ok: false, error: 'codeLength' };
   const results = await Promise.all(list.map(async (c) => ((await c.side.pair(code)) ? c : null)));
   const hit = results.find(Boolean);
-  if (!hit) return { ok: false, error: '配对码不对 (连续错 3 次后 agent 会换新码)' };
+  if (!hit) return { ok: false, error: 'wrongCode' };
   chrome.notifications.clear('pair-' + hit.port).catch(() => {});
   return { ok: true, agent: hit.info.agent?.label };
 }
@@ -300,24 +303,24 @@ async function revoke(pub) {
   delete trust.agents[pub];
   if (!trust.revoked.includes(pub)) trust.revoked.push(pub);
   await saveTrust();
-  // 断开它现有的连接; 重连时会被告知已撤销, 连接器随即换新密钥, 需要重新配对
+  // Drop its connections. On reconnect it is told it was revoked, rotates its key and has to pair again
   for (const c of conns.values()) if (c.side?.sC === pub) c.ws.close();
   return { ok: true };
 }
 
-// ---------- chrome.* 路径解析 ----------
+// ---------- Resolving chrome.* paths ----------
 
 function resolve(path) {
   const parts = String(path).split('.');
   let owner = chrome;
   for (const seg of parts.slice(0, -1)) {
     owner = owner ? owner[seg] : undefined;
-    if (owner == null) throw new Error('chrome.' + path + ' 不存在 (可能缺权限)');
+    if (owner == null) throw new Error('chrome.' + path + ' does not exist (a permission may be missing)');
   }
   return { owner, member: owner[parts[parts.length - 1]] };
 }
 
-// ---------- 命令分发 ----------
+// ---------- Commands ----------
 
 async function handle(method, p, conn) {
   await staleCleanup;
@@ -327,7 +330,7 @@ async function handle(method, p, conn) {
     case 'bridge.status':
       return status(conn);
 
-    // 便捷方法
+    // Conveniences
     case 'tabs.list': {
       const tabs = await chrome.tabs.query({});
       return tabs.map((t) => {
@@ -357,7 +360,7 @@ async function handle(method, p, conn) {
       attached.delete('tab:' + p.tabId);
       return { closed: p.tabId };
 
-    // 通用 CDP
+    // Any CDP method
     case 'cdp.targets':
       return toJSONSafe(await chrome.debugger.getTargets());
     case 'cdp.attach': {
@@ -373,14 +376,14 @@ async function handle(method, p, conn) {
       return (await chrome.debugger.sendCommand(d, p.cdpMethod, p.cdpParams || {})) ?? null;
     }
 
-    // 通用 chrome.* API
+    // Any chrome.* API
     case 'api.call': {
       const { owner, member } = resolve(p.path);
       if (typeof member !== 'function') return toJSONSafe(member);
       return toJSONSafe(await member.apply(owner, p.args || []));
     }
 
-    // 通用 chrome.* 事件
+    // Any chrome.* event
     case 'events.subscribe':
       return subscribe(p.path, conn);
     case 'events.unsubscribe':
@@ -389,11 +392,11 @@ async function handle(method, p, conn) {
       return [...subscriptions].filter(([, s]) => s.conns.has(conn)).map(([path]) => path);
 
     default:
-      throw new Error('未知方法: ' + method);
+      throw new Error('Unknown method: ' + method);
   }
 }
 
-// 没指定窗口时开在普通窗口里: 用户此刻若在用无痕窗口, 不往他的无痕窗口里塞标签.
+// Without a windowId, use a normal window: don't put tabs into an incognito window the user may be in.
 async function defaultWindowId() {
   const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
   if (last && !last.incognito) return last.id;
@@ -401,14 +404,14 @@ async function defaultWindowId() {
   return normal ? normal.id : undefined;
 }
 
-// ---------- chrome.debugger 封装 ----------
+// ---------- chrome.debugger ----------
 
 function debuggeeOf(p) {
   let d;
   if (p.tabId !== undefined) d = { tabId: p.tabId };
   else if (p.targetId !== undefined) d = { targetId: p.targetId };
   else if (p.extensionId !== undefined) d = { extensionId: p.extensionId };
-  else throw new Error('需要 tabId / targetId / extensionId 之一');
+  else throw new Error('One of tabId / targetId / extensionId is required');
   if (p.sessionId) d.sessionId = p.sessionId;
   return d;
 }
@@ -420,8 +423,8 @@ const keyOf = (d) =>
 
 const keyOfSource = (s) => (s.tabId !== undefined ? 'tab:' + s.tabId : s.targetId !== undefined ? 'target:' + s.targetId : 'ext:' + s.extensionId);
 
-// 多个会话共用同一个附加: 第一个来的真正 attach, 后来的只登记为 owner
-// 附加进行中 (还在开 domain) 时后来的会话也要等它做完, 否则命令会早于 Network.enable 发出
+// Sessions share one attachment: the first really attaches, later ones are only added as owners.
+// While attaching is in progress (domains being enabled) they wait too, or their commands would precede Network.enable
 async function ensureAttached(d, enableDomains, conn) {
   const k = keyOf(d);
   if (attaching.has(k)) await attaching.get(k);
@@ -430,7 +433,7 @@ async function ensureAttached(d, enableDomains, conn) {
     await attaching.get(k);
   }
   const e = attached.get(k);
-  if (!e) throw new Error(k + ' 刚附加就被解除了 (标签关闭或用户点了取消), 请重试');
+  if (!e) throw new Error(k + ' was detached right after attaching (tab closed or canceled by the user), please retry');
   e.owners.add(conn);
 }
 
@@ -439,22 +442,22 @@ async function doAttach(d, enableDomains) {
     await chrome.debugger.attach(d, PROTOCOL_VERSION);
   } catch (e) {
     const m = String((e && e.message) || e);
-    if (/already attached/i.test(m)) throw new Error('该页面已被其他调试器占用 (DevTools 或别的扩展), 无法附加: ' + m);
+    if (/already attached/i.test(m)) throw new Error('Cannot attach, another debugger is using this page (DevTools or another extension): ' + m);
     throw e;
   }
   attached.set(keyOf(d), { d, owners: new Set() });
   if (!enableDomains || d.tabId === undefined) return;
   for (const dom of TAB_DOMAINS) {
-    await chrome.debugger.sendCommand(d, dom + '.enable', {}).catch((e) => log('enable 失败', dom, e));
+    await chrome.debugger.sendCommand(d, dom + '.enable', {}).catch((e) => log('enable failed', dom, e));
   }
   await chrome.debugger
     .sendCommand(d, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
-    .catch((e) => log('setAutoAttach 失败', e));
+    .catch((e) => log('setAutoAttach failed', e));
 }
 
-// 子会话启动时是暂停的: 先打开它的 domain 并让它继续自动附加更深层的子目标,
-// 然后放行. 否则子框架最早的请求 (常常走缓存, 0ms) 会在开记录之前就发完.
-// 放行放在 finally 里, 任何一步失败都不能让子框架一直挂着.
+// Child sessions start paused: enable their domains and auto-attach for deeper targets first, then let them run.
+// Otherwise the earliest requests of a child frame (often cached, 0 ms) would be over before recording starts.
+// Resuming is in finally: no failure may leave a child frame hanging.
 async function prepareChild(child) {
   try {
     for (const dom of CHILD_DOMAINS) await chrome.debugger.sendCommand(child, dom + '.enable', {}).catch(() => {});
@@ -471,7 +474,7 @@ async function detach(d, conn) {
   const e = attached.get(k);
   if (!e || !e.owners.has(conn)) return { detached: k, wasAttached: false };
   e.owners.delete(conn);
-  if (e.owners.size > 0) return { detached: k, stillUsedBy: e.owners.size, 说明: '其他会话仍在使用, 黄条保留' };
+  if (e.owners.size > 0) return { detached: k, stillUsedBy: e.owners.size, note: 'Other sessions are still using it, so the yellow bar stays' };
   await realDetach(k, e.d);
   return { detached: k };
 }
@@ -484,7 +487,7 @@ async function realDetach(k, d) {
 }
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  // 子会话 (OOPIF / worker) 一出现就准备好, 否则收不到它的网络事件
+  // Prepare child sessions (OOPIF / worker) as soon as they appear, or their network events are lost
   if (method === 'Target.attachedToTarget' && params && params.sessionId && source.tabId !== undefined) {
     prepareChild({ tabId: source.tabId, sessionId: params.sessionId });
   }
@@ -494,7 +497,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   for (const c of e.owners) send(c, msg);
 });
 
-// 用户点了黄条上的「取消」、标签关闭或页面崩溃: 通知所有在用的会话
+// The user clicked Cancel on the yellow bar, the tab closed or the page crashed: tell every session using it
 chrome.debugger.onDetach.addListener((source, reason) => {
   const k = keyOfSource(source);
   const e = attached.get(k);
@@ -505,8 +508,8 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => attached.delete('tab:' + tabId));
 
-// service worker 重启后, 上一代留下的附加已无人记账: 启动时统一解除.
-// detach 只能解除本扩展自己的附加, 不会误伤 DevTools 或别的扩展.
+// After a service worker restart nobody owns the attachments left behind: release them all at startup.
+// detach only affects this extension's own attachments, not DevTools or other extensions.
 const staleCleanup = chrome.debugger
   .getTargets()
   .then((targets) =>
@@ -518,14 +521,14 @@ const staleCleanup = chrome.debugger
   )
   .catch(() => {});
 
-// ---------- chrome.* 事件订阅 ----------
-// 每个事件只挂一个 listener, 转发给订阅了它的会话.
+// ---------- chrome.* event subscriptions ----------
+// One listener per event, forwarded to the sessions that subscribed to it.
 
 function subscribe(path, conn) {
   let s = subscriptions.get(path);
   if (!s) {
     const { member: ev } = resolve(path);
-    if (!ev || typeof ev.addListener !== 'function') throw new Error('chrome.' + path + ' 不是事件');
+    if (!ev || typeof ev.addListener !== 'function') throw new Error('chrome.' + path + ' is not an event');
     s = { ev, conns: new Set(), listener: null };
     s.listener = (...args) => {
       const msg = { event: 'chrome', path, at: Date.now(), args: toJSONSafe(args) };
@@ -552,17 +555,17 @@ function dropSubscriber(path, conn) {
   subscriptions.delete(path);
 }
 
-// ---------- 生命周期 ----------
-// MV3 的 service worker 空闲 30 秒会被回收, 回收后只能靠 alarm (最短 30 秒) 唤醒,
-// 新会话就得等那么久. 所以让它常驻: 每 20 秒调一次扩展 API 重置空闲计时.
-// alarm 仍保留, 万一被回收 (例如 Chrome 更新) 也能自己恢复.
+// ---------- Lifecycle ----------
+// Chrome stops an MV3 service worker after 30 idle seconds, and then only an alarm (30 seconds at best) wakes it,
+// so a new session would wait that long. Keep it alive by calling an extension API every 20 seconds.
+// The alarm stays, so it recovers by itself if it is stopped anyway (e.g. by a Chrome update).
 
 chrome.alarms.create('keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(scan);
 chrome.runtime.onStartup.addListener(scan);
 chrome.runtime.onInstalled.addListener(scan);
 
-// 只接受本扩展自己页面 (弹窗) 的消息
+// Only accept messages from this extension's own pages (the popup)
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (sender.id !== chrome.runtime.id || sender.tab) return;
   const run = { status: () => (scan(), popupStatus()), pair: () => pairWith(msg.code), revoke: () => revoke(msg.pub) }[msg?.type];

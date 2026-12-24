@@ -1,4 +1,4 @@
-// 测试用: 以「另一个 agent」的身份启动连接器 (父进程是这个脚本, 而不是测试主进程)
+// For tests: starts the connector as "another agent" (its parent is this script, not the main test process)
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 const p = spawn('node', [fileURLToPath(new URL('../connector/index.js', import.meta.url))], { stdio: 'inherit' });

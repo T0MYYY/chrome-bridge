@@ -9,11 +9,11 @@ const check = (name, ok, extra = '') => { results.push(ok); console.log(ok ? 'PA
 const p = (comm, args = comm) => ({ base: baseOf(comm), args });
 
 check('shell', isLauncher(p('/bin/zsh', '/bin/zsh -c x')) && isLauncher(p('-zsh')));
-check('npx 可执行文件', isLauncher(p('/usr/local/bin/npx')));
-check('node 跑 npm-cli.js', isLauncher(p('node', 'node /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js run x')));
-check('npm 改过进程标题 (npm run x)', isLauncher(p('npm run who', 'npm run who')));
-check('npx 改过进程标题 (npm exec x)', isLauncher(p('npm exec chrome-bridge', 'npm exec chrome-bridge')));
-check('真正的 agent 不是启动层', !isLauncher(p('claude', 'claude --x')) && !isLauncher(p('node', 'node /path/to/my-agent.js')));
+check('npx executable', isLauncher(p('/usr/local/bin/npx')));
+check('node running npm-cli.js', isLauncher(p('node', 'node /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js run x')));
+check('npm with a rewritten process title (npm run x)', isLauncher(p('npm run who', 'npm run who')));
+check('npx with a rewritten process title (npm exec x)', isLauncher(p('npm exec chrome-bridge', 'npm exec chrome-bridge')));
+check('real agents are not launchers', !isLauncher(p('claude', 'claude --x')) && !isLauncher(p('node', 'node /path/to/my-agent.js')));
 
 check('Windows shells are launchers', ['cmd.exe', 'powershell.exe', 'pwsh.exe', 'C:\\Windows\\System32\\CMD.EXE'].every((c) => isLauncher(p(c))));
 check('Windows: node running npx-cli.js (path with spaces)', isLauncher(p('node.exe', '"C:\\Program Files\\nodejs\\node.exe" "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js" x')));

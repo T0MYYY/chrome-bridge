@@ -1,17 +1,35 @@
+<div align="center">
+
+[English](README.md) | **简体中文**
+
 # Chrome Bridge
 
-[English](README.md) · **中文**
+**一个 MCP server，让 AI agent 直接操作你日常在用的 Chrome：profile、登录状态、cookie 和扩展都是现成的。**
 
-一个 MCP server，让 AI agent 直接操作**你日常在用的 Chrome**：默认 profile、登录状态、cookie 和扩展都是现成的。不需要 `--remote-debugging-port`，也不用另开一个自动化浏览器。任何 MCP 客户端都能用，包括 Claude Code、Codex 等。
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D4)](#安装)
+[![Chrome](https://img.shields.io/badge/Chrome-116%2B-4285F4?logo=googlechrome&logoColor=white)](#安装)
+[![Node.js](https://img.shields.io/badge/Node.js-18%2B-5FA04E?logo=nodedotjs&logoColor=white)](#安装)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20server-5B5BD6)](https://modelcontextprotocol.io)
+[![License](https://img.shields.io/badge/License-MIT-lightgrey)](LICENSE)
 
-分两部分：
+</div>
+
+不需要 `--remote-debugging-port`，也不用另开一个自动化浏览器。任何 MCP 客户端都能用，包括 Claude Code、Codex 等。
+
+```mermaid
+flowchart LR
+    A["Agent"] -->|"MCP (stdio)"| C["连接器<br/>127.0.0.1:9333–9352"]
+    C <==>|"加密 WebSocket"| E["扩展"]
+    E -->|"chrome.debugger"| T["你的标签页"]
+
+    classDef own fill:#1F3A60,stroke:#1F3A60,color:#fff;
+    class C,E own;
+```
 
 - **扩展**（`extension/`）：MV3 扩展，通过 `chrome.debugger` 提供 Chrome DevTools Protocol 能力，并开放全部 `chrome.*` API。
 - **连接器**（`connector/`）：由 agent 启动的 stdio MCP server，与扩展之间走一条经过鉴权、加密的本机 WebSocket。
 
-```
-agent ──stdio/MCP──▶ 连接器 (127.0.0.1:9333–9352) ◀══ 加密 WebSocket ══ 扩展 ──chrome.debugger──▶ 你的标签页
-```
+---
 
 ## 特性
 
@@ -20,25 +38,17 @@ agent ──stdio/MCP──▶ 连接器 (127.0.0.1:9333–9352) ◀══ 加�
 - **完整的网络与 console 记录**，包括跨站 iframe（OOPIF）和 worker。`chrome_navigate` 先附加调试器再导航，从第一个字节开始记录。
 - **通用出口**：任意 CDP 方法（`chrome_cdp`）、任意 `chrome.*` API（`chrome_api`）、任意 `chrome.*` 事件（`chrome_events`）。
 - **多个会话可以同时使用**：每个 agent 会话有自己的端口，扩展会跟所有会话都连上。调试器附加和事件订阅按会话做引用计数，一个会话 detach 或退出，绝不会影响其他会话。新会话不到 1 秒就能被发现。
+- **结果直接存成文件**：下载的文件、很大的结果和机密内容可以不经过对话（见[存成文件](#存成文件)）。
 
-## 工具
+<div align="center">
 
-| 工具 | 作用 |
-|---|---|
-| `chrome_tabs` | 列出标签页。`attached` 表示本会话已附加；`otherSessions` 大于 0 表示有其他会话在用 |
-| `chrome_new_tab` / `chrome_close_tab` | 开、关标签页（`active:false` 在后台打开） |
-| `chrome_navigate` | 先附加再导航，然后等页面到达指定的 `readyState` |
-| `chrome_eval` | 在页面里执行 JS，支持顶层 `await` |
-| `chrome_screenshot` | 截可视区域或整页，返回 PNG |
-| `chrome_network` / `chrome_console` | 读取记录下来的网络请求，以及 console、日志和异常，含 iframe 与 worker |
-| `chrome_detach` | 释放本会话的调试器附加 |
-| `chrome_cdp` / `chrome_targets` | 对标签页、target 或子会话发送任意 CDP 方法 |
-| `chrome_api` | 任意 `chrome.*` API，如 `windows.create`、`cookies.getAll` |
-| `chrome_events` | 订阅、读取、退订任意 `chrome.*` 事件 |
-| `chrome_status` | agent 身份、配对状态（待配对时附配对码）、端口，以及所有已接入的会话 |
-| `chrome_wait` | 等待一段时间，不用借助 shell |
+<img src="docs/popup.zh-CN.png" width="300" alt="弹窗：待配对的 agent、已接入的会话、已配对的 agent">
 
-**存成文件**：`chrome_eval`、`chrome_screenshot`、`chrome_network`、`chrome_console`、`chrome_cdp`、`chrome_api` 可以带一个 `saveTo`（绝对路径）。结果直接写进这个文件，agent 只看到「已保存，35 字节」，大文件不占它的上下文，机密内容也不会进对话。二进制原样写入：用 `chrome_eval` 执行 `fetch('/report.pdf')`，就能带着你的登录状态把文件下载下来。文件只有你本人能读，已有的文件绝不覆盖。
+</div>
+
+弹窗跟随浏览器语言，也可以在右上角自己选：英语、简体中文、繁体中文、日语、韩语、西班牙语、巴西葡萄牙语、法语、德语。给 agent 看的内容一律是英文。
+
+---
 
 ## 安装
 
@@ -76,13 +86,57 @@ cd chrome-bridge/connector && npm install
 
 以后更新：`git pull`，在 `chrome://extensions` 重新加载扩展，然后在正在运行的会话里执行一次客户端的 MCP 重连（例如 Claude Code 的 `/mcp`）。
 
+---
+
+## 工具
+
+| 工具 | 作用 |
+|---|---|
+| `chrome_tabs` | 列出标签页。`attached` 表示本会话已附加；`otherSessions` 大于 0 表示有其他会话在用 |
+| `chrome_new_tab` / `chrome_close_tab` | 开、关标签页（`active:false` 在后台打开） |
+| `chrome_navigate` | 先附加再导航，然后等页面到达指定的 `readyState` |
+| `chrome_eval` | 在页面里执行 JS，支持顶层 `await` |
+| `chrome_screenshot` | 截可视区域或整页，返回 PNG |
+| `chrome_network` / `chrome_console` | 读取记录下来的网络请求，以及 console、日志和异常，含 iframe 与 worker |
+| `chrome_detach` | 释放本会话的调试器附加 |
+| `chrome_cdp` / `chrome_targets` | 对标签页、target 或子会话发送任意 CDP 方法 |
+| `chrome_api` | 任意 `chrome.*` API，如 `windows.create`、`cookies.getAll` |
+| `chrome_events` | 订阅、读取、退订任意 `chrome.*` 事件 |
+| `chrome_status` | agent 身份、配对状态（待配对时附配对码）、端口，以及所有已接入的会话 |
+| `chrome_wait` | 等待一段时间，不用借助 shell |
+
+### 存成文件
+
+`chrome_eval`、`chrome_screenshot`、`chrome_network`、`chrome_console`、`chrome_cdp`、`chrome_api` 可以带一个 `saveTo`（绝对路径）。结果直接写进这个文件，agent 只看到大小：
+
+```json
+{ "saved": "/home/me/report.pdf", "bytes": 48213 }
+```
+
+- 大文件不占 agent 的上下文，机密内容不进对话。
+- 二进制原样写入：用 `chrome_eval` 执行 `fetch('/report.pdf')`，就能带着你的登录状态把文件下载下来。
+- 文件只有你本人能读，已有的文件绝不覆盖。
+
+---
+
 ## 配对与 agent 身份
 
-- **什么算「同一个 agent」**：在 macOS 上，连接器沿父进程链往上找（跳过 shell 和 `npx` 这类启动器）到 agent 进程，用 `codesign` 校验这个**运行中进程的代码签名**，身份记为「团队 ID + 标识符」。例如 Claude Code 是 `Q6L2SF6YDW:com.anthropic.claude-code`（Anthropic PBC），Codex 是 `2DC432GLL2:codex`。agent 升级后身份不变。Windows 上做法相同，校验可执行文件的 **Authenticode 签名**，身份记为「发布者 + 程序名」。Linux 没有代码签名，一律按路径识别，路径里的版本号不算，所以升级后不用重新配对。没有签名的 agent（例如 Node 写的 CLI）在各个系统上都退化为按脚本或可执行文件路径识别。完全无法识别时，使用只在当前会话有效的内存身份。
-- **凭据**：每个 agent 有一把 P-256 签名密钥。macOS 上存在**钥匙串**里，经 `security -i` 从 stdin 写入，不会出现在进程列表中；Windows 和 Linux 上存在用户目录下的 `.config/chrome-bridge/agents/*.json`，只有你的账户能读（Linux 上权限为 `0600`）。扩展也有一把自己的、不可导出的密钥，存在 IndexedDB 里。
+配对的对象是 agent，不是单个会话。连接器沿父进程链往上找，跳过 shell 和 `npx` 这类启动器，找到启动它的 agent：
+
+| | 怎么认出 agent | 密钥存在哪里 |
+|---|---|---|
+| **macOS** | 运行中进程的代码签名：「团队 ID + 标识符」，例如 `Q6L2SF6YDW:com.anthropic.claude-code` | 钥匙串 |
+| **Windows** | 可执行文件的 Authenticode 签名：「发布者 + 程序名」 | 用户目录下的 `.config/chrome-bridge/agents/` |
+| **Linux** | 可执行文件的路径，不计版本号 | `~/.config/chrome-bridge/agents/`，权限 `0600` |
+
+agent 升级后不用重新配对。没有签名的 agent（例如 Node 或 Python 写的 CLI）在各个系统上都按脚本或可执行文件的路径识别。完全无法识别时，使用只在当前会话有效的临时身份。
+
+- **凭据**：每个 agent 有一把 P-256 签名密钥，只有你的账户能读。macOS 上经 `security -i` 从 stdin 写入，不会出现在进程列表中。扩展也有一把自己的、不可导出的密钥，存在 IndexedDB 里。
 - **握手**（SIGMA 结构，只用标准 WebCrypto）：双方对「双方静态公钥 + 本次新生成的 ECDH 公钥」的握手记录签名，再派生出两个方向各一把 AES-GCM 密钥。之后每一帧都加密并带序号。
 - **配对证明**：配对码有 40 bit 熵，经 PBKDF2（30 万次迭代）处理，以 agent 公钥为盐，并绑定到这条通道的握手记录。双方都必须证明自己知道这个码；连续猜错 3 次，码就作废。
 - **管理**：弹窗里列出已配对的 agent（含签名强度、最近使用时间），可以**撤销**。撤销后它的会话立即断开，该 agent 会换一把新密钥，需要重新配对。
+
+---
 
 ## 安全
 
@@ -98,6 +152,10 @@ cd chrome-bridge/connector && npm install
 
 为了让 `chrome_api` 能调用任意 API，扩展申请了很宽的权限（`debugger`、`<all_urls>` 等）。已配对的 agent 实际上拥有浏览器的完全控制权，只配对你信任的 agent。
 
+> **注意防范提示词注入（prompt injection）。** agent 读到的网页里，可能藏着专门写给它的指令，而它是带着你的登录状态在操作。为了保持通用和低延迟，Chrome Bridge 会原样传递网页内容，没有内置护栏（guardrail）或分类器（classifier）。欢迎 fork，按你的任务类型自己加上。
+
+---
+
 ## 多会话的原理
 
 - 每个连接器占用 `127.0.0.1:9333–9352` 中第一个空闲端口。20 个都被占时，每 2 秒重试一次。
@@ -107,12 +165,16 @@ cd chrome-bridge/connector && npm install
 - service worker 靠每 20 秒一次的心跳保持常驻，占约十几 MB 内存，所以 Chrome 闲置很久之后，发现新会话也一样快。
 - 两个会话同时用同一个标签页时，CDP 状态是共享的。`chrome_tabs` 会标出其他会话正在用的标签页。
 
+---
+
 ## 排障
 
-- **提示「未配对」**：工具结果里有配对码，点 Chrome 工具栏的 Chrome Bridge 图标输入即可。`chrome_status` 也会显示这个码。
-- **提示「扩展未接入」**：先用 `chrome_status` 看本会话的端口，再打开扩展弹窗（打开弹窗时也会立即重扫一次端口）。确认扩展已启用，且版本是 3.x。
+- **提示未配对（not paired）**：工具结果里有配对码，点 Chrome 工具栏的 Chrome Bridge 图标输入即可。`chrome_status` 也会显示这个码。
+- **提示 "Extension not connected"（扩展未接入）**：先用 `chrome_status` 看本会话的端口，再打开扩展弹窗（打开弹窗时也会立即重扫一次端口）。确认扩展已启用，且版本是 3.x。
 - **标签页上一直有黄色「正在调试」提示条**：可能有其他会话还在用它（看 `chrome_tabs` 的 `otherSessions`），也可以调用 `chrome_detach`。在黄条上点「取消」会让所有会话都从这个标签页断开，下次命令会自动重新附加。
 - 日志：连接器的日志写到 stderr；扩展的日志在 `chrome://extensions` → Chrome Bridge →「Service Worker」。
+
+---
 
 ## 开发
 
@@ -120,9 +182,12 @@ cd chrome-bridge/connector && npm install
 node test/protocol.test.mjs      # 握手、配对与各类攻击场景 (内存中)
 node test/integration.test.mjs   # 真实连接器进程 + 模拟扩展
 node test/agent.test.mjs         # agent 识别: 跳过 shell / npm 等启动层
+node test/i18n.test.mjs          # 界面语言是否齐全
 ```
 
 `CHROME_BRIDGE_PORT` 用来改连接器的起始端口（默认 `9333`）。改了它，也要同步改 `extension/background.js` 里的 `BASE_PORT`。两边的 `PORT_SPAN`（20）必须一致。
+
+要加一种界面语言，在 `extension/i18n.js` 里加上它的名字和文字即可。
 
 ## 许可证
 

@@ -1,5 +1,5 @@
-// 集成测试: 真实连接器进程 + 用 Node 模拟的扩展端 (同一份 session.js).
-// 运行: node test/integration.test.mjs   (macOS 上会在钥匙串里写测试凭据, 结束时删除)
+// Integration test: real connector processes + an extension side simulated in Node (same session.js).
+// Run: node test/integration.test.mjs   (on macOS it writes test credentials to the Keychain and deletes them at the end)
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -22,7 +22,7 @@ function connector(viaLauncher = false) {
   const args = viaLauncher ? [join(root, 'test', 'launch.mjs')] : [join(root, 'connector', 'index.js')];
   const p = spawn('node', args, { stdio: ['pipe', 'pipe', 'pipe'] });
   p.log = '';
-  p.port = new Promise((res) => p.stderr.on('data', (d) => { p.log += d; const m = String(d).match(/127\.0\.0\.1:(\d+), 等待/); if (m) res(Number(m[1])); }));
+  p.port = new Promise((res) => p.stderr.on('data', (d) => { p.log += d; const m = String(d).match(/127\.0\.0\.1:(\d+), waiting/); if (m) res(Number(m[1])); }));
   let buf = '', id = 1; const replies = new Map();
   p.stdout.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(l); replies.get(m.id)?.(m); } catch {} } });
   const rpc = (method, params) => new Promise((res) => { const i = id++; replies.set(i, res); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
@@ -32,7 +32,7 @@ function connector(viaLauncher = false) {
   return p;
 }
 
-// 模拟扩展: 身份与信任表跨连接保留, 和真扩展一样
+// Simulated extension: identity and trust list survive reconnects, like the real one
 const extId = await (async () => { const kp = await P.newSigningKey(); return { sk: kp.privateKey, pub: await P.exportPub(kp.publicKey) }; })();
 const trust = new Map();
 
@@ -55,32 +55,32 @@ function fakeExt(port, handler = (m) => ({ id: m.id, ok: true, result: [{ tabId:
   return Object.assign(st, { side, ws, close: () => ws.close() });
 }
 
-const codeIn = (t) => t.match(/配对码 ([0-9A-Z]{4}-[0-9A-Z]{4})/)?.[1];
+const codeIn = (t) => t.match(/pairing code ([0-9A-Z]{4}-[0-9A-Z]{4})/)?.[1];
 
-// 1. 首次: 待配对, 工具返回配对码; 用码配对后可用
+// 1. First use: waiting to pair, tools return the code; works after pairing with it
 const A = connector(); await A.init(); const pa = await A.port;
 let e = fakeExt(pa); await sleep(500);
 let r = await A.tool('chrome_tabs');
 const code = codeIn(r.text);
-check('未配对时工具返回配对码', r.err && e.pending && !!code, code);
+check('tools return a pairing code while unpaired', r.err && e.pending && !!code, code);
 const st = await A.tool('chrome_status');
-check('chrome_status 显示待配对与同一个码', st.text.includes('待配对') && st.text.includes(code));
-check('agent 身份被识别 (测试进程: 按脚本路径)', /integration\.test\.mjs/.test(st.text) && /"strength": "path"/.test(st.text));
-check('错码被拒', (await e.side.pair('ZZZZ-ZZZZ')) === false);
-check('正确码配对成功', (await e.side.pair(code)) === true); await sleep(200);
+check('chrome_status shows waiting for pairing and the same code', st.text.includes('waiting for pairing') && st.text.includes(code));
+check('the agent is identified (test process: by script path)', /integration\.test\.mjs/.test(st.text) && /"strength": "path"/.test(st.text));
+check('a wrong code is refused', (await e.side.pair('ZZZZ-ZZZZ')) === false);
+check('the right code pairs', (await e.side.pair(code)) === true); await sleep(200);
 r = await A.tool('chrome_tabs');
-check('配对后工具调用走通 (经加密通道)', !r.err && r.text.includes('fake-ext'), r.text.slice(0, 50));
+check('tool calls work after pairing (through the encrypted channel)', !r.err && r.text.includes('fake-ext'), r.text.slice(0, 50));
 
-// 2. 同一个 agent 的新会话: 直接就绪, 不用配对
+// 2. New session of the same agent: ready at once, no pairing
 const B = connector(); await B.init(); const pb = await B.port;
 const e2 = fakeExt(pb); await sleep(600);
 r = await B.tool('chrome_tabs');
-check('同一 agent 的新会话免配对', e2.ready && !e2.pending && !r.err, r.text.slice(0, 40));
+check('a new session of the same agent needs no pairing', e2.ready && !e2.pending && !r.err, r.text.slice(0, 40));
 
-// 3. 扩展重连 (模拟扩展重载): 不用重新配对
+// 3. Extension reconnects (simulated reload): no new pairing
 e2.close(); await sleep(200);
 const e2b = fakeExt(pb); await sleep(500);
-check('扩展重连后免配对', e2b.ready && !(await B.tool('chrome_tabs')).err);
+check('no pairing after the extension reconnects', e2b.ready && !(await B.tool('chrome_tabs')).err);
 
 // 3b. saveTo: the result goes to a file, not to the agent
 const dir = mkdtempSync(join(tmpdir(), 'cb-'));
@@ -131,44 +131,44 @@ check('saveTo: only absolute paths are accepted', s.err && !existsSync('relative
 rmSync(dir, { recursive: true });
 e2c.close(); await sleep(200);
 
-// 4. 另一个 agent (父进程不同): 拿不到 A 的信任, 需要自己配对
+// 4. Another agent (different parent process): doesn't get A's trust, has to pair itself
 const C = connector(true); await C.init(); const pc = await C.port;
 const e3 = fakeExt(pc); await sleep(600);
 r = await C.tool('chrome_tabs');
-check('不同 agent 不继承信任, 需要单独配对', r.err && !!codeIn(r.text) && e3.pending && !e3.ready);
+check('a different agent inherits no trust and has to pair', r.err && !!codeIn(r.text) && e3.pending && !e3.ready);
 
-// 5. 在线猜码: 3 次错误后码作废换新
+// 5. Online guessing: a new code after 3 wrong attempts
 const c1 = codeIn(r.text);
 for (let i = 0; i < 3; i++) await e3.side.pair(P.newCode());
 const c2 = codeIn((await C.tool('chrome_tabs')).text);
-check('连续 3 次错码后换新配对码', c1 && c2 && c1 !== c2, `${c1} -> ${c2}`);
+check('a new code after 3 wrong attempts', c1 && c2 && c1 !== c2, `${c1} -> ${c2}`);
 
-// 6. 撤销: 扩展把 A/B 这个 agent 标为撤销 -> 连接器换钥, 重新进入待配对
+// 6. Revoking: the extension marks agent A/B as revoked -> the connector rotates its key and waits to pair again
 const oldPub = [...trust.entries()].find(([, v]) => v === 'trusted')[0];
 trust.set(oldPub, 'revoked');
-fakeExt(pb); await sleep(800); // 这一条会被告知 revoked, 连接器换钥后断开
+fakeExt(pb); await sleep(800); // this one is told it was revoked; the connector rotates its key and disconnects
 const e4 = fakeExt(pb); await sleep(800);
 r = await B.tool('chrome_tabs');
-check('撤销后连接器换新密钥并要求重新配对', r.err && !!codeIn(r.text) && e4.pending && B.log.includes('更换密钥'));
+check('after revoking, the connector rotates its key and asks to pair again', r.err && !!codeIn(r.text) && e4.pending && B.log.includes('rotating key'));
 
-// 7. 网页来源 / 无来源的连接直接被拒
+// 7. Connections from a web page or without an origin are refused
 const bad = await new Promise((res) => { const w = new WebSocket(`ws://127.0.0.1:${pa}`, { origin: 'https://evil.example' }); w.on('unexpected-response', (_q, x) => res(x.statusCode)); w.on('open', () => res('open')); w.on('error', () => {}); });
-check('网页来源被拒', bad === 401, String(bad));
+check('web page origins are refused', bad === 401, String(bad));
 
-// 8. 探测地址: 扩展靠 bridge 字段识别, connector 字段标明是哪个连接器; core 可被其他连接器复用
+// 8. Probe address: the extension checks the bridge field, connector names the connector; core can be reused by others
 const probe = await (await fetch(`http://127.0.0.1:${pa}/chrome-bridge`)).json();
-check('探测返回 bridge 与 connector 名', probe.bridge === 'chrome-bridge' && probe.connector === 'chrome-bridge' && probe.protocol === P.PROTOCOL, JSON.stringify(probe));
+check('the probe returns bridge and connector name', probe.bridge === 'chrome-bridge' && probe.connector === 'chrome-bridge' && probe.protocol === P.PROTOCOL, JSON.stringify(probe));
 const core = await import('../connector/core.js').catch((x) => ({ err: x.message }));
-check('core.js 导出 createBridge', typeof core.createBridge === 'function', core.err || '');
+check('core.js exports createBridge', typeof core.createBridge === 'function', core.err || '');
 
-// 9. 进程内使用 core: close() 之后端口释放, 进程可以正常退出
+// 9. core in-process: after close() the port is free and the process can exit
 const inproc = core.createBridge({ name: 'inproc-test', version: '0' });
 for (let i = 0; i < 50 && !inproc.port; i++) await sleep(100);
 const ipPort = inproc.port;
 const before = await fetch(`http://127.0.0.1:${ipPort}/chrome-bridge`).then((x) => x.json()).catch(() => null);
 await inproc.close?.();
 const after = await fetch(`http://127.0.0.1:${ipPort}/chrome-bridge`).then(() => 'open').catch(() => 'closed');
-check('core.close() 释放端口', before?.connector === 'inproc-test' && after === 'closed', `${ipPort} ${after}`);
+check('core.close() frees the port', before?.connector === 'inproc-test' && after === 'closed', `${ipPort} ${after}`);
 
 for (const p of [A, B, C]) await p.end();
 for (const x of [e, e2b, e3, e4]) try { x.close(); } catch {}

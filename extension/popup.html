@@ -1,56 +1,82 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <style>
-      body { font: 13px/1.5 -apple-system, sans-serif; width: 320px; padding: 12px 14px; margin: 0; color: #1f2328; }
-      h1 { font-size: 13px; margin: 0 0 10px; display: flex; align-items: center; gap: 6px; }
-      h1 img { width: 16px; height: 16px; }
-      h2 { font-size: 12px; color: #59636e; font-weight: 600; margin: 12px 0 4px; }
-      .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
-      .on { background: #2ea043; }
-      .off { background: #cf222e; }
-      .card { border: 1px solid #d0d7de; border-radius: 6px; padding: 6px 8px; margin: 4px 0; }
-      .pending { border-color: #d4790b; background: #fff8ed; }
-      .meta { color: #59636e; font-size: 12px; word-break: break-all; }
-      .row { display: flex; gap: 6px; margin-top: 6px; }
-      input { flex: 1; font: 15px ui-monospace, monospace; letter-spacing: 1px; padding: 4px 6px; text-transform: uppercase; border: 1px solid #d0d7de; border-radius: 4px; }
-      button { font: inherit; padding: 3px 10px; border-radius: 4px; border: 1px solid #d0d7de; background: #f6f8fa; cursor: pointer; }
-      button.primary { background: #1f3a60; color: #fff; border-color: #1f3a60; }
-      button.link { border: none; background: none; color: #cf222e; padding: 0; font-size: 12px; }
-      .msg { font-size: 12px; margin-top: 4px; min-height: 16px; }
-      .err { color: #cf222e; }
-      .ok { color: #1a7f37; }
-      .hint { color: #59636e; font-size: 12px; margin-top: 10px; }
-      code { background: #f3f3f3; padding: 1px 4px; border-radius: 3px; }
-      .agent { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+      :root { color-scheme: light dark; --bg: #f4f5f7; --card: #fff; --fill: #eff1f4; --ink: #22252b; --soft: #626872; --rule: #e9ebef; --act: #1f3a60; --on-act: #fff; --wait: #fdf3e2; --wait-ink: #9c5a08; --good: #2ba463; --good-ink: #23834a; --bad: #c93a34; --shadow: 0 1px 2px rgb(20 25 35 / .06), 0 2px 8px rgb(20 25 35 / .04); }
+      @media (prefers-color-scheme: dark) {
+        :root { --bg: #101012; --card: #1c1c1f; --fill: #2c2c30; --ink: #f2f2f4; --soft: #b0b0b8; --rule: #333338; --act: #8cb4ea; --on-act: #10243d; --wait: #3d2c0c; --wait-ink: #f0b75c; --good: #3cc47c; --good-ink: #69c48c; --bad: #ff938c; --shadow: 0 0 0 1px #2b2b2f; }
+      }
+      * { box-sizing: border-box; min-width: 0; }
+      [hidden] { display: none !important; }
+      body { width: 348px; margin: 0; padding: 12px; background: var(--bg); color: var(--ink); font: 13px/1.5 system-ui, sans-serif; }
+      button, input, select { font: inherit; color: inherit; border: 0; border-radius: 8px; }
+      button, select { cursor: pointer; }
+      :focus-visible { outline: 2px solid var(--act); outline-offset: 1px; }
+      header { display: grid; grid-template-columns: 32px 1fr auto; column-gap: 10px; align-items: center; padding: 2px 4px 0; }
+      header img { width: 32px; height: 32px; }
+      h1 { font-size: 15px; font-weight: 600; line-height: 1.3; margin: 0; }
+      select { field-sizing: content; padding: 4px 6px; background: none; color: var(--soft); font-size: 12px; }
+      select:hover { background: var(--fill); }
+      option { background: var(--card); color: var(--ink); }
+      h2 { font-size: 12px; font-weight: 400; color: var(--soft); margin: 14px 4px 6px; }
+      .card { background: var(--card); border-radius: 12px; box-shadow: var(--shadow); }
+      .item { padding: 9px 12px; }
+      .item + .item { border-top: 1px solid var(--rule); }
+      .head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+      .name { font-weight: 600; overflow-wrap: anywhere; }
+      .meta { color: var(--soft); font-size: 12px; overflow-wrap: anywhere; }
+      .list { display: flex; flex-wrap: wrap; column-gap: 12px; }
+      .side { flex: none; color: var(--soft); font-size: 12px; }
+      .dot::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; background: var(--soft); }
+      .dot.on::before { background: var(--good); }
+      .pending { background: var(--wait); box-shadow: none; }
+      .pending .meta { color: var(--wait-ink); }
+      .row { display: flex; gap: 8px; margin-top: 8px; }
+      input { flex: 1; height: 38px; padding: 0 12px; background: var(--card); box-shadow: var(--shadow); font: 17px ui-monospace, monospace; letter-spacing: 2px; text-transform: uppercase; }
+      input::placeholder { color: var(--soft); opacity: .5; }
+      .primary { flex: none; padding: 0 18px; background: var(--act); color: var(--on-act); font-weight: 600; }
+      .primary:disabled { opacity: .5; }
+      .revoke { flex: none; padding: 0; background: none; color: var(--soft); font-size: 12px; }
+      .revoke:hover, .revoke[data-armed='1'] { color: var(--bad); }
+      .msg { margin: 6px 4px 0; font-size: 12px; }
+      .msg:empty { display: none; }
+      .err { color: var(--bad); }
+      .ok { color: var(--good-ink); }
+      footer { margin: 12px 4px 0; color: var(--soft); font-size: 11.5px; }
     </style>
   </head>
   <body>
-    <h1><img src="icon48.png" alt="" />Chrome Bridge</h1>
-    <div><span id="dot" class="dot off"></span><span id="state">检查中…</span></div>
+    <header>
+      <img src="icon48.png" alt="" />
+      <div>
+        <h1>Chrome Bridge</h1>
+        <div id="state" class="meta dot" data-t="checking"></div>
+      </div>
+      <select id="lang"></select>
+    </header>
 
     <section id="pairBox" hidden>
-      <h2>待配对</h2>
-      <div id="pendingList"></div>
+      <h2 data-t="toPair"></h2>
+      <div id="pendingList" class="card pending"></div>
       <div class="row">
         <input id="code" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false" />
-        <button id="pairBtn" class="primary">配对</button>
+        <button id="pairBtn" class="primary" data-t="pair"></button>
       </div>
-      <div id="pairMsg" class="msg"></div>
     </section>
+    <div id="pairMsg" class="msg"></div>
 
     <section id="sessionBox" hidden>
-      <h2>已接入的会话</h2>
-      <div id="sessionList"></div>
+      <h2 data-t="sessions"></h2>
+      <div id="sessionList" class="card"></div>
     </section>
 
     <section id="agentBox" hidden>
-      <h2>已配对的 agent</h2>
-      <div id="agentList"></div>
+      <h2 data-t="agents"></h2>
+      <div id="agentList" class="card"></div>
     </section>
 
-    <div class="hint" id="hint"></div>
-    <script src="popup.js"></script>
+    <footer id="hint"></footer>
+    <script type="module" src="popup.js"></script>
   </body>
 </html>
