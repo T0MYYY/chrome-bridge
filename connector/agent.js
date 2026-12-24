@@ -1,13 +1,15 @@
-// 识别启动本连接器的 agent, 并读写它的长期凭据.
+// Identifies the agent that started this connector, and reads/writes its long-term credentials.
 //
-// 身份 (macOS): 沿父进程链跳过 shell/npx 之类的中间层, 找到 agent 进程, 用 codesign
-// 校验这个运行中进程的签名, 取「团队 ID + 标识符」. agent 升级后身份不变; 别的软件
-// 自己启动连接器时, 父进程是它自己, 签名对不上, 拿不到已配对 agent 的凭据.
-// 没有签名的 agent (如跑在 node 上的 CLI) 退化为按可执行文件 / 脚本路径识别.
-// 父进程已消失等无法识别的情况: 返回 null, 调用方改用只在本进程有效的临时身份.
+// Identity (macOS): walk up the parent processes, skipping layers like shell/npx, to the agent process and verify
+// the signature of that running process with codesign: team ID + identifier. It survives agent upgrades. If other
+// software starts the connector, that software is the parent, its signature differs and it gets no paired credentials.
+// Agents without a signature (e.g. CLIs running on node) fall back to the path of the executable / script.
+// Identity (Windows): same idea, from the executable's Authenticode signature: publisher + program name.
+// Identity (Linux): no code signing, so always the path, ignoring version numbers in it.
+// When identification fails (e.g. the parent is gone): returns null and the caller uses an identity for this process only.
 //
-// 凭据: macOS 存钥匙串 (经 `security -i` 从 stdin 写入, 不出现在进程参数里),
-// 其他系统存 ~/.config/chrome-bridge/agents/*.json (0600).
+// Credentials: in the Keychain on macOS (written through `security -i` on stdin, so not in the process arguments),
+// elsewhere in .config/chrome-bridge/agents/*.json in the home folder, readable only by the user.
 
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -15,28 +17,72 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-const run = (cmd, args) =>
+const run = (cmd, args, opts) =>
   new Promise((resolve) =>
-    execFile(cmd, args, { timeout: 5000 }, (e, stdout, stderr) => resolve({ ok: !e, stdout: String(stdout), stderr: String(stderr) }))
+    execFile(cmd, args, { timeout: 5000, ...opts }, (e, stdout, stderr) => resolve({ ok: !e, stdout: String(stdout), stderr: String(stderr) }))
   );
 
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'env', 'timeout', 'nohup']);
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'env', 'timeout', 'nohup', 'cmd', 'powershell', 'pwsh']);
 const NODE_LIKE = new Set(['node', 'bun', 'deno']);
-const NODE_WRAPPERS = /(^|\/)(npx|npm|pnpm|yarn|bunx|npx-cli\.js|npm-cli\.js)$/;
+const INTERPRETER = /^(node|bun|deno|python[\d.]*w?)$/i;
+const NODE_WRAPPERS = /(^|[\\/])(npx|npm|pnpm|yarn|bunx|npx-cli\.js|npm-cli\.js)$/;
 const SERVICE = 'chrome-bridge';
+
+// Program name without its folder, a login shell's "-" prefix or Windows' .exe
+export const baseOf = (comm) => comm.replace(/^.*[\\/]/, '').replace(/^-/, '').replace(/^(.*)\.exe$/i, (_, n) => n.toLowerCase());
 
 async function proc(pid) {
   const r = await run('ps', ['-o', 'ppid=,comm=', '-p', String(pid)]);
   const m = r.stdout.trim().match(/^(\d+)\s+(.*)$/);
   if (!m) return null;
   const args = (await run('ps', ['-o', 'args=', '-p', String(pid)])).stdout.trim();
-  return { pid, ppid: Number(m[1]), comm: m[2], base: path.basename(m[2]).replace(/^-/, ''), args };
+  // On Linux, recent Node versions report the thread name "MainThread"; the real name starts the command line
+  const comm = m[2] === 'MainThread' ? args.split(/\s+/)[0] : m[2];
+  // The process of a shell or Python script is named after the script: go by the program running it
+  const exe = process.platform === 'linux' ? baseOf((await exePath(pid)) || '') : '';
+  return { pid, ppid: Number(m[1]), base: SHELLS.has(exe) || exe.startsWith('python') ? exe : baseOf(comm), args };
 }
 
-// node/bun 进程跑的脚本 (第一个不是选项的参数)
+// Windows has no ps and PowerShell starts slowly, so fetch the whole parent chain in one go.
+// Pids get reused after a parent exits: one that started later than its child is not the real parent.
+const WIN_CHAIN = `
+$p = Get-CimInstance Win32_Process -Filter "ProcessId=$env:CB_PID"
+$out = @()
+for ($i = 0; $i -lt 8 -and $p; $i++) {
+  $born = $p.CreationDate
+  $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)"
+  if (-not $p -or $p.CreationDate -gt $born) { break }
+  $out += @{ pid = $p.ProcessId; name = $p.Name; exe = $p.ExecutablePath; args = $p.CommandLine }
+}
+ConvertTo-Json -Compress @($out)`;
+
+const WIN_SIGNER = `
+$s = Get-AuthenticodeSignature -LiteralPath $env:CB_EXE
+if ($s.Status -eq 'Valid') { $s.SignerCertificate.GetNameInfo('SimpleName', $false) }`;
+
+async function powershell(script, vars) {
+  // Under PowerShell 7, the inherited PSModulePath keeps the built-in 5.1 from finding its modules
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
+  const exe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const utf8 = '[Console]::OutputEncoding = [Text.Encoding]::UTF8\n';
+  const r = await run(exe, ['-NoProfile', '-NonInteractive', '-Command', utf8 + script], { timeout: 30000, windowsHide: true, env: { ...env, ...vars } });
+  return r.stdout.trim();
+}
+
+// From the parent process upwards
+async function* ancestors() {
+  if (process.platform === 'win32') {
+    const chain = JSON.parse((await powershell(WIN_CHAIN, { CB_PID: String(process.pid) })) || '[]');
+    for (const p of chain) yield { ...p, args: p.args || '', base: baseOf(p.name) };
+    return;
+  }
+  for (let p = await proc(process.ppid); p; p = p.ppid > 1 ? await proc(p.ppid) : null) yield p;
+}
+
+// The script an interpreter runs: the first argument that isn't an option or an option's value
 function scriptOf(args) {
-  const parts = args.split(/\s+/).slice(1);
-  return parts.find((a) => !a.startsWith('-')) || '';
+  const parts = (args.match(/"[^"]*"|\S+/g) || []).slice(1).map((a) => a.replace(/^"(.*)"$/, '$1'));
+  return parts.find((a, i) => !a.startsWith('-') && !/^-([XWr]|-require|-import)$/.test(parts[i - 1])) || '';
 }
 
 async function codesignOf(pid) {
@@ -52,21 +98,32 @@ async function codesignOf(pid) {
   return { team, identifier, org };
 }
 
-// 启动层: shell、npx/npm 等. npm 会把进程标题改成 "npm run x" / "npm exec x", 所以按第一个词判断
+// Launchers: shells, npx/npm etc. npm changes the process title to "npm run x" / "npm exec x", so go by the first word
 export function isLauncher(p) {
   const first = p.base.split(/\s+/)[0];
   const viaNodeWrapper = NODE_LIKE.has(first) && NODE_WRAPPERS.test(scriptOf(p.args));
   return SHELLS.has(first) || viaNodeWrapper || NODE_WRAPPERS.test(first);
 }
 
+// An upgrade only changes the version and must not look like a new agent: versions in a path become *. macOS relies on signatures.
+export function stablePath(f) {
+  if (process.platform === 'darwin') return f;
+  const s = f.replace(/ \(deleted\)$/, '').replace(/(^|[\\/@])v?\d+(\.\d+)+[^\\/]*(?=[\\/]|$)/g, '$1*');
+  return process.platform === 'win32' ? s.toLowerCase() : s;
+}
+
 export async function identifyAgent() {
-  let p = await proc(process.ppid);
-  for (let hops = 0; p && hops < 6 && isLauncher(p); hops++) p = p.ppid > 1 ? await proc(p.ppid) : null;
+  let p = null;
+  let hops = 0;
+  for await (const a of ancestors()) {
+    p = isLauncher(a) ? null : a;
+    if (p || ++hops >= 6) break;
+  }
   if (!p || p.pid <= 1) return null;
 
   if (process.platform === 'darwin') {
     const sig = await codesignOf(p.pid);
-    // 校验期间父进程若已退出, pid 可能被复用: 再确认一次链路仍在
+    // If the parent exited during verification its pid may have been reused: confirm the chain still holds
     if (process.ppid === 1) return null;
     if (sig) {
       return {
@@ -77,16 +134,22 @@ export async function identifyAgent() {
     }
   }
 
-  if (NODE_LIKE.has(p.base)) {
+  if (INTERPRETER.test(p.base)) {
     const script = scriptOf(p.args);
     if (script) {
       const real = await fs.realpath(script).catch(() => script);
-      return { id: `path:${real}`, label: `${path.basename(real)} (${p.base}, 未签名)`, strength: 'path' };
+      return { id: `path:${stablePath(real)}`, label: `${path.basename(real)} (${p.base}, unsigned)`, strength: 'path' };
     }
   }
-  const exe = await exePath(p.pid);
+  const exe = p.exe || (await exePath(p.pid));
   if (!exe) return null;
-  return { id: `path:${exe}`, label: `${path.basename(exe)} (未签名)`, strength: 'path' };
+  if (process.platform === 'win32') {
+    const signer = await powershell(WIN_SIGNER, { CB_EXE: exe });
+    if (signer) return { id: `authenticode:${signer}:${p.base}`, label: `${p.base} · ${signer}`, strength: 'signed' };
+  }
+  // Script unknown (e.g. the process changed its title): at least don't share one identity per interpreter
+  const title = INTERPRETER.test(baseOf(exe)) ? '#' + p.args.split(/\s+/)[0] : '';
+  return { id: `path:${stablePath(exe)}${title}`, label: `${p.base} (unsigned)`, strength: 'path' };
 }
 
 async function exePath(pid) {
@@ -95,7 +158,7 @@ async function exePath(pid) {
   return r.stdout.split('\n').find((l) => l.startsWith('n'))?.slice(1) || null;
 }
 
-// ---------------- 凭据存储 ----------------
+// ---------------- Credential storage ----------------
 
 const account = (agentId) => createHash('sha256').update(agentId).digest('hex').slice(0, 32);
 const fileOf = (agentId) => path.join(os.homedir(), '.config', 'chrome-bridge', 'agents', account(agentId) + '.json');
@@ -116,14 +179,14 @@ export async function loadCredential(agentId) {
 export async function saveCredential(agentId, cred) {
   const json = JSON.stringify(cred);
   if (process.platform === 'darwin') {
-    const value = Buffer.from(json).toString('base64'); // base64 不含空格引号, 无需转义
+    const value = Buffer.from(json).toString('base64'); // base64 has no spaces or quotes, so nothing to escape
     const label = 'Chrome Bridge agent key';
     const cmd = `add-generic-password -U -s ${SERVICE} -a ${account(agentId)} -l "${label}" -j "${agentId.replace(/"/g, '')}" -w ${value}\n`;
     await new Promise((resolve, reject) => {
       const p = spawn('security', ['-i'], { stdio: ['pipe', 'ignore', 'pipe'] });
       let err = '';
       p.stderr.on('data', (d) => (err += d));
-      p.on('exit', (code) => (code === 0 && !err.trim() ? resolve() : reject(new Error('写入钥匙串失败: ' + err.trim()))));
+      p.on('exit', (code) => (code === 0 && !err.trim() ? resolve() : reject(new Error('Could not write to the Keychain: ' + err.trim()))));
       p.stdin.end(cmd);
     });
     return;

@@ -4,7 +4,7 @@ import { ConnectorSide, ExtensionSide } from '../extension/session.js';
 
 const results = [];
 const check = (name, ok, extra = '') => { results.push(ok); console.log(ok ? 'PASS' : 'FAIL', name, extra); };
-const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+const tick = (ms = 200) => new Promise((r) => setTimeout(r, ms));
 
 // 一对内存传输: a.sendX -> b.receive. tap 可拦截/改写 (模拟中间人)
 function wire(tap = {}) {

@@ -3,18 +3,23 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { rmSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { stablePath } from '../connector/agent.js';
 import * as P from '../extension/protocol.js';
 import { ExtensionSide } from '../extension/session.js';
 
 const require = createRequire(new URL('../connector/', import.meta.url));
 const WebSocket = require('ws');
-const root = new URL('..', import.meta.url).pathname;
+const root = fileURLToPath(new URL('..', import.meta.url));
 const results = [];
 const check = (name, ok, extra = '') => { results.push(ok); console.log(ok ? 'PASS' : 'FAIL', name, extra); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function connector(viaLauncher = false) {
-  const args = viaLauncher ? [root + 'test/launch.mjs'] : [root + 'connector/index.js'];
+  const args = viaLauncher ? [join(root, 'test', 'launch.mjs')] : [join(root, 'connector', 'index.js')];
   const p = spawn('node', args, { stdio: ['pipe', 'pipe', 'pipe'] });
   p.log = '';
   p.port = new Promise((res) => p.stderr.on('data', (d) => { p.log += d; const m = String(d).match(/127\.0\.0\.1:(\d+), 等待/); if (m) res(Number(m[1])); }));
@@ -120,10 +125,11 @@ check('core.close() 释放端口', before?.connector === 'inproc-test' && after 
 for (const p of [A, B, C]) await p.end();
 for (const x of [e, e2b, e3, e4]) try { x.close(); } catch {}
 
-// 清理测试凭据 (钥匙串)
-if (process.platform === 'darwin') {
-  for (const id of [`path:${root}test/integration.test.mjs`, `path:${root}test/launch.mjs`]) {
-    const acct = createHash('sha256').update(id).digest('hex').slice(0, 32);
+// Remove the test credentials
+for (const f of ['integration.test.mjs', 'launch.mjs']) {
+  const acct = createHash('sha256').update('path:' + stablePath(join(root, 'test', f))).digest('hex').slice(0, 32);
+  if (process.platform !== 'darwin') rmSync(join(homedir(), '.config', 'chrome-bridge', 'agents', acct + '.json'), { force: true });
+  else {
     try { execFileSync('security', ['delete-generic-password', '-s', 'chrome-bridge', '-a', acct], { stdio: 'ignore' }); } catch {}
   }
 }

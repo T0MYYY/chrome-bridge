@@ -76,8 +76,8 @@ cd chrome-bridge/connector && npm install
 
 ## 配对与 agent 身份
 
-- **什么算「同一个 agent」**：在 macOS 上，连接器沿父进程链往上找（跳过 shell 和 `npx` 这类启动器）到 agent 进程，用 `codesign` 校验这个**运行中进程的代码签名**，身份记为「团队 ID + 标识符」。例如 Claude Code 是 `Q6L2SF6YDW:com.anthropic.claude-code`（Anthropic PBC），Codex 是 `2DC432GLL2:codex`。agent 升级后身份不变。没有签名的 agent（例如 Node 写的 CLI）退化为按脚本或可执行文件路径识别。完全无法识别时，使用只在当前会话有效的内存身份。
-- **凭据**：每个 agent 有一把 P-256 签名密钥。macOS 上存在**钥匙串**里，经 `security -i` 从 stdin 写入，不会出现在进程列表中；其他系统存在 `~/.config/chrome-bridge/agents/*.json`，权限 `0600`。扩展也有一把自己的、不可导出的密钥，存在 IndexedDB 里。
+- **什么算「同一个 agent」**：在 macOS 上，连接器沿父进程链往上找（跳过 shell 和 `npx` 这类启动器）到 agent 进程，用 `codesign` 校验这个**运行中进程的代码签名**，身份记为「团队 ID + 标识符」。例如 Claude Code 是 `Q6L2SF6YDW:com.anthropic.claude-code`（Anthropic PBC），Codex 是 `2DC432GLL2:codex`。agent 升级后身份不变。Windows 上做法相同，校验可执行文件的 **Authenticode 签名**，身份记为「发布者 + 程序名」。Linux 没有代码签名，一律按路径识别，路径里的版本号不算，所以升级后不用重新配对。没有签名的 agent（例如 Node 写的 CLI）在各个系统上都退化为按脚本或可执行文件路径识别。完全无法识别时，使用只在当前会话有效的内存身份。
+- **凭据**：每个 agent 有一把 P-256 签名密钥。macOS 上存在**钥匙串**里，经 `security -i` 从 stdin 写入，不会出现在进程列表中；Windows 和 Linux 上存在用户目录下的 `.config/chrome-bridge/agents/*.json`，只有你的账户能读（Linux 上权限为 `0600`）。扩展也有一把自己的、不可导出的密钥，存在 IndexedDB 里。
 - **握手**（SIGMA 结构，只用标准 WebCrypto）：双方对「双方静态公钥 + 本次新生成的 ECDH 公钥」的握手记录签名，再派生出两个方向各一把 AES-GCM 密钥。之后每一帧都加密并带序号。
 - **配对证明**：配对码有 40 bit 熵，经 PBKDF2（30 万次迭代）处理，以 agent 公钥为盐，并绑定到这条通道的握手记录。双方都必须证明自己知道这个码；连续猜错 3 次，码就作废。
 - **管理**：弹窗里列出已配对的 agent（含签名强度、最近使用时间），可以**撤销**。撤销后它的会话立即断开，该 agent 会换一把新密钥，需要重新配对。
@@ -87,12 +87,12 @@ cd chrome-bridge/connector && npm install
 能防住的：
 
 - **本机程序冒充连接器**（在端口区间里监听）：它没有已配对的密钥，最多只能发起一个配对请求，而你手里不会有它的码，忽略即可。
-- **程序自己启动连接器**，想蹭某个 agent 的配对：它作为父进程，签名对不上，会被当作一个新的、未配对的 agent。
+- **程序自己启动连接器**，想蹭某个 agent 的配对：它作为父进程，签名（Linux 上是路径）对不上，会被当作一个新的、未配对的 agent。
 - **程序冒充扩展**，想给 agent 喂假结果：没有受信任的密钥，没有码也过不了配对，握手直接失败。
 - **在中间转发、注入、篡改或重放流量**：通道端到端加密，每帧带序号。
 - **网页**：只接受来自 `chrome-extension://` 的 WebSocket 连接；探测地址不返回 CORS 头。
 
-防不住的：**以你的用户身份运行、专门针对这个工具的恶意程序**。比如读取 agent 的钥匙串项（知道条目名的话，`security` 就能读出来）、注入 agent 或 Chrome 进程、借辅助功能权限替你点弹窗。桌面系统对同一用户下的程序本来就隔离不彻底，Chrome 自己的 cookie 也是这个级别的保护。我们的目标是：其他软件**没法简单访问**你的浏览器，要访问就必须专门针对这个工具来攻击。
+防不住的：**以你的用户身份运行、专门针对这个工具的恶意程序**。比如读取 agent 的密钥（直接读文件；在钥匙串里的，知道条目名后 `security` 也能读出来）、注入 agent 或 Chrome 进程、借辅助功能权限替你点弹窗。桌面系统对同一用户下的程序本来就隔离不彻底，Chrome 自己的 cookie 也是这个级别的保护。我们的目标是：其他软件**没法简单访问**你的浏览器，要访问就必须专门针对这个工具来攻击。
 
 为了让 `chrome_api` 能调用任意 API，扩展申请了很宽的权限（`debugger`、`<all_urls>` 等）。已配对的 agent 实际上拥有浏览器的完全控制权，只配对你信任的 agent。
 

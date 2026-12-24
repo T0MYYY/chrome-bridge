@@ -396,9 +396,16 @@ export function createBridge({ name, version, onCdpEvent = () => {}, onChromeEve
   };
 }
 
-// 会话结束 (stdin 关闭, 或父进程消失被过继给 launchd) 就退出, 不留孤儿进程占着端口
+// Exit when the session ends (stdin closed or parent gone), so no orphan keeps the port
 export function exitWithParent() {
   process.stdin.on('end', () => process.exit(0));
   process.stdin.on('close', () => process.exit(0));
-  setInterval(() => process.ppid === 1 && process.exit(0), 5000).unref();
+  const parent = process.ppid; // checking for 1 is not enough: Linux may reparent to systemd --user, Windows never changes it
+  setInterval(() => {
+    try {
+      process.kill(parent, 0);
+    } catch (e) {
+      if (e.code === 'ESRCH') process.exit(0);
+    }
+  }, 5000).unref();
 }
