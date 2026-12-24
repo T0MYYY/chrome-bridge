@@ -38,6 +38,8 @@ agent ──stdio/MCP──▶ 连接器 (127.0.0.1:9333–9352) ◀══ 加�
 | `chrome_status` | agent 身份、配对状态（待配对时附配对码）、端口，以及所有已接入的会话 |
 | `chrome_wait` | 等待一段时间，不用借助 shell |
 
+**存成文件**：`chrome_eval`、`chrome_screenshot`、`chrome_network`、`chrome_console`、`chrome_cdp`、`chrome_api` 可以带一个 `saveTo`（绝对路径）。结果直接写进这个文件，agent 只看到「已保存，35 字节」，大文件不占它的上下文，机密内容也不会进对话。二进制原样写入：用 `chrome_eval` 执行 `fetch('/report.pdf')`，就能带着你的登录状态把文件下载下来。文件只有你本人能读，已有的文件绝不覆盖。
+
 ## 安装
 
 需要 Chrome 116+、Node.js 18+，以及一个 MCP 客户端。

@@ -38,6 +38,8 @@ agent ──stdio/MCP──▶ connector (127.0.0.1:9333–9352) ◀══ encry
 | `chrome_status` | Agent identity, pairing state (with the code while pairing), port, and all connected sessions |
 | `chrome_wait` | Sleep without a shell |
 
+**Saving to a file.** `chrome_eval`, `chrome_screenshot`, `chrome_network`, `chrome_console`, `chrome_cdp` and `chrome_api` take an optional `saveTo` (an absolute path). The result goes straight into that file and the agent only sees `saved, 35 bytes`, so large files stay out of its context and secrets out of the conversation. Binary data is written as is: `chrome_eval` with `fetch('/report.pdf')` downloads the file with your login. The file is readable only by you, and an existing file is never overwritten.
+
 ## Install
 
 Requirements: Chrome 116+, Node.js 18+, and an MCP client.

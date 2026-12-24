@@ -14,6 +14,8 @@
 //
 // 注意: stdout 专属于 MCP 协议, 所有日志必须走 stderr.
 
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -315,6 +317,76 @@ const TOOLS = [
   },
 ];
 
+// ---------------- Saving to a file ----------------
+// With saveTo the result goes straight to a file and the agent only sees its size: keeps large data out of the context and secrets out of the conversation.
+
+const SAVE_TO = {
+  type: 'string',
+  description: 'Absolute path. Writes the result to this new file (readable only by the user; fails if it exists) and returns only its size, not the content',
+};
+for (const t of TOOLS) {
+  if (['chrome_eval', 'chrome_screenshot', 'chrome_network', 'chrome_console', 'chrome_cdp', 'chrome_api'].includes(t.name)) {
+    t.inputSchema.properties.saveTo = SAVE_TO;
+  }
+}
+
+// Runs in the page: binary objects can only be passed out as base64
+const TO_PLAIN = `async function () {
+  const v = this instanceof Response ? await this.blob() : this;
+  if (!(v instanceof Blob || v instanceof ArrayBuffer || ArrayBuffer.isView(v))) return { json: v };
+  const url = await new Promise((ok, no) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result);
+    r.onerror = () => no(r.error);
+    r.readAsDataURL(new Blob([v]));
+  });
+  return { base64: url.slice(url.indexOf(',') + 1) };
+}`;
+
+const evaluated = (r) => {
+  if (r?.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+  return r?.result;
+};
+
+async function bytesOf(name, a) {
+  if (name === 'chrome_eval') {
+    let v = evaluated(await cdp(a.tabId, 'Runtime.evaluate', { expression: a.expression, awaitPromise: true, allowUnsafeEvalBlockedByCSP: true }));
+    if (v?.objectId) {
+      const call = { objectId: v.objectId, functionDeclaration: TO_PLAIN, returnByValue: true, awaitPromise: true };
+      const plain = evaluated(await cdp(a.tabId, 'Runtime.callFunctionOn', call)).value;
+      if (plain.base64 !== undefined) return Buffer.from(plain.base64, 'base64');
+      v = { value: plain.json };
+    }
+    return Buffer.from(typeof v?.value === 'string' ? v.value : JSON.stringify(v?.value ?? null, null, 1));
+  }
+  const [c] = (await dispatch(name, a)).content;
+  if (c.type === 'image') return Buffer.from(c.data, 'base64');
+  if (name === 'chrome_cdp') {
+    const r = JSON.parse(c.text);
+    if (r && 'base64Encoded' in r) return Buffer.from(r.body ?? r.data, r.base64Encoded ? 'base64' : 'utf8');
+    if (['Page.captureScreenshot', 'Page.printToPDF'].includes(a.method) && r?.data) return Buffer.from(r.data, 'base64');
+  }
+  return Buffer.from(c.text);
+}
+
+async function save(name, { saveTo, ...a }) {
+  if (!path.isAbsolute(saveTo)) throw new Error('saveTo must be an absolute path');
+  // Claim the file before running: if it can't be saved, nothing with side effects should happen
+  const file = await fs.open(saveTo, 'wx', 0o600).catch((e) => {
+    throw new Error(e.code === 'EEXIST' ? `${saveTo} already exists and will not be overwritten` : `Cannot write ${saveTo}: ${e.code}`);
+  });
+  try {
+    const bytes = await bytesOf(name, a);
+    await file.writeFile(bytes);
+    await file.close();
+    return text({ saved: saveTo, bytes: bytes.length });
+  } catch (e) {
+    await file.close().catch(() => {});
+    await fs.rm(saveTo, { force: true });
+    throw e;
+  }
+}
+
 const text = (v) => ({
   content: [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v, null, 1) }],
 });
@@ -464,6 +536,7 @@ const INSTRUCTIONS = `控制用户日常使用的 Chrome (默认 profile, 含其
 - 无痕窗口: chrome_api windows.create [{"incognito":true, "focused":false}] 得到 windowId, 再 chrome_new_tab {windowId}; 结束时 chrome_api windows.remove [windowId]。
 - 任意 chrome.* API 与事件: chrome_api / chrome_events。
 - 需要等待时用 chrome_wait, 不必借助 shell。
+- To download a file, or when the result is large or secret (keys etc.), pass saveTo: it goes straight to a file and you only see its size. For binary files, have chrome_eval return a fetch() result or a Blob.
 
 多会话:
 - 同一个 Chrome 可能同时被几个 agent 会话使用, 各会话互不抢占。chrome_tabs 里 otherSessions > 0 的标签正被别的会话操作, 不要去碰。
@@ -487,7 +560,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }))
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   try {
-    return await dispatch(req.params.name, req.params.arguments || {});
+    const { name, arguments: a = {} } = req.params;
+    return await (a.saveTo ? save : dispatch)(name, a);
   } catch (e) {
     return { isError: true, content: [{ type: 'text', text: '失败: ' + String((e && e.message) || e) }] };
   }

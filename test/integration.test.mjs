@@ -3,8 +3,8 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { rmSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stablePath } from '../connector/agent.js';
@@ -82,6 +82,55 @@ e2.close(); await sleep(200);
 const e2b = fakeExt(pb); await sleep(500);
 check('扩展重连后免配对', e2b.ready && !(await B.tool('chrome_tabs')).err);
 
+// 3b. saveTo: the result goes to a file, not to the agent
+const dir = mkdtempSync(join(tmpdir(), 'cb-'));
+const SECRET = 'sk-must-not-be-seen-é€😀-0123456789';
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 255, 10, 13]);
+let ran = 0;
+e2b.close(); await sleep(200);
+const e2c = fakeExt(pb, (m) => {
+  const q = m.params || {};
+  const p = q.cdpParams || {};
+  const ok = (result) => ({ id: m.id, ok: true, result });
+  if (m.method === 'api.call') return ok([{ name: 'sid', value: SECRET }]);
+  if (q.cdpMethod === 'Page.captureScreenshot') return ok({ data: PNG.toString('base64') });
+  if (q.cdpMethod === 'Network.getResponseBody') return ok(p.requestId === 'bin' ? { body: PNG.toString('base64'), base64Encoded: true } : { body: SECRET, base64Encoded: false });
+  if (q.cdpMethod === 'Runtime.callFunctionOn') return ok({ result: { value: p.objectId === 'blob' ? { base64: PNG.toString('base64') } : { json: { a: SECRET } } } });
+  if (q.cdpMethod === 'Runtime.evaluate') {
+    ran++;
+    if (p.expression === 'throw') return ok({ exceptionDetails: { text: 'boom' } });
+    if (p.expression === 'text') return ok({ result: { type: 'string', value: SECRET } });
+    return ok({ result: { type: 'object', objectId: p.expression } });
+  }
+  return ok({});
+});
+await sleep(500);
+const saved = async (file, name, args) => { const f = join(dir, file); const r = await B.tool(name, { tabId: 1, ...args, saveTo: f }); return { ...r, f, data: existsSync(f) ? readFileSync(f) : null }; };
+const quiet = (r) => !r.err && !r.text.includes('sk-') && r.text.includes(r.f.replaceAll('\\', '\\\\'));
+let s = await saved('text', 'chrome_eval', { expression: 'text' });
+check('saveTo: a string is written as is, only its size is returned', quiet(s) && s.data?.toString() === SECRET && s.text.includes(String(s.data.length)), s.text.replace(/\s+/g, ' '));
+check('saveTo: the file is readable only by the user', process.platform === 'win32' || (statSync(s.f).mode & 0o777) === 0o600);
+s = await saved('blob', 'chrome_eval', { expression: 'blob' });
+check('saveTo: a binary object from the page is written byte for byte', quiet(s) && s.data?.equals(PNG));
+s = await saved('json', 'chrome_eval', { expression: 'object' });
+check('saveTo: a plain object is saved as JSON', quiet(s) && JSON.parse(s.data).a === SECRET);
+s = await saved('shot.png', 'chrome_screenshot', {});
+check('saveTo: a screenshot is saved as PNG', quiet(s) && s.data?.equals(PNG));
+s = await saved('body.bin', 'chrome_cdp', { method: 'Network.getResponseBody', params: { requestId: 'bin' } });
+const s2 = await saved('body.txt', 'chrome_cdp', { method: 'Network.getResponseBody', params: { requestId: 'txt' } });
+check('saveTo: response bodies: base64 is decoded, text kept as is', quiet(s) && s.data?.equals(PNG) && quiet(s2) && s2.data?.toString() === SECRET);
+s = await saved('api', 'chrome_api', { path: 'cookies.getAll' });
+check('saveTo: a chrome_api result is saved as JSON', quiet(s) && JSON.parse(s.data)[0].value === SECRET);
+writeFileSync(join(dir, 'mine'), 'original'); ran = 0;
+s = await saved('mine', 'chrome_eval', { expression: 'text' });
+check('saveTo: an existing file is kept and nothing is run', s.err && s.data.toString() === 'original' && ran === 0, s.text);
+s = await saved('none', 'chrome_eval', { expression: 'throw' });
+check('saveTo: no empty file is left after an error', /boom/.test(s.text) && s.data === null);
+s = await B.tool('chrome_eval', { tabId: 1, expression: 'text', saveTo: 'relative.txt' });
+check('saveTo: only absolute paths are accepted', s.err && !existsSync('relative.txt'));
+rmSync(dir, { recursive: true });
+e2c.close(); await sleep(200);
+
 // 4. 另一个 agent (父进程不同): 拿不到 A 的信任, 需要自己配对
 const C = connector(true); await C.init(); const pc = await C.port;
 const e3 = fakeExt(pc); await sleep(600);
@@ -97,7 +146,6 @@ check('连续 3 次错码后换新配对码', c1 && c2 && c1 !== c2, `${c1} -> $
 // 6. 撤销: 扩展把 A/B 这个 agent 标为撤销 -> 连接器换钥, 重新进入待配对
 const oldPub = [...trust.entries()].find(([, v]) => v === 'trusted')[0];
 trust.set(oldPub, 'revoked');
-e2b.close(); await sleep(200);
 fakeExt(pb); await sleep(800); // 这一条会被告知 revoked, 连接器换钥后断开
 const e4 = fakeExt(pb); await sleep(800);
 r = await B.tool('chrome_tabs');
